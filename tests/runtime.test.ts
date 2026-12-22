@@ -105,7 +105,7 @@ test.each(['{broken', '{"expression":717}'])('isolated Repair call rewrites %s b
   ]);
   expect(JSON.stringify(history)).not.toMatch(/broken|717|21\*2|invalid_arguments/);
   expect(events.map(event => event.type)).toEqual([
-    'turn.start', 'attempt.start', 'attempt.end', 'repair.start', 'repair.end',
+    'turn.start', 'attempt.start', 'attempt.end', 'experience.updated', 'repair.start', 'repair.end',
     'attempt.start', 'attempt.end', 'turn.end',
   ]);
   expect(runtime.state.toolHistory.map(item => item.status)).toEqual(['failed', 'success']);

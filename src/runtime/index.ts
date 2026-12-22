@@ -1,19 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { defaultPolicy } from '../domain.js';
 import type {
-  ApprovalDecision, ApprovalLevel, ApprovalRequest, AttemptRef, Checkpoint, RuntimePolicy,
+  ApprovalDecision, ApprovalLevel, ApprovalRequest, AttemptRef, ExperienceUpdate, RuntimePolicy,
   ToolCallSummary, ToolError, ToolResult, ToolSchema,
 } from '../domain.js';
+import { recordFailure, selectExperiences } from '../exp/index.js';
 import type { Message, ModelClient, ToolCall } from '../model/index.js';
 import { readAnchors } from '../store/anchors.js';
-import { SessionLog, type CompactionEvent } from '../store/session-log.js';
+import { replaySession, startSession, type CompactionEvent } from '../store/session.js';
 import { spillOutput } from '../store/spill.js';
 import { appendTrace, type Attempt } from '../store/trace.js';
 import { failure, type ToolRegistry } from '../tools/registry.js';
 import { approvalOutcome, dangerousCommand } from './approval.js';
 import { compact, estimateTokens, prunePlaceholder } from './context.js';
 
+export { clearExperiences, listExperiences } from '../exp/index.js';
+export { listSessions } from '../store/session.js';
+
 export type RuntimeEvent =
+  | ExperienceUpdate
+  | { type: 'experience.injected'; turn: number; ids: string[] }
   | { type: 'turn.start'; turn: number }
   | { type: 'model.delta'; delta: string }
   | { type: 'model.retry' }
@@ -30,30 +36,33 @@ export type RuntimeEvent =
   | ({ type: 'attempt.end' } & Attempt)
   | { type: 'turn.end'; turn: number; error?: string };
 
-interface SessionState {
-  sessionId: string;
-  globalSummary: string;
-  anchors: Record<string, string>;
-  lastCompactionSeq: number;
-  recentMessages: Message[];
-  toolHistory: ToolCallSummary[];
-  checkpoints: Checkpoint[];
-  retry: { turn: number; perFingerprint: Record<string, number>; sessionTotal: number };
-}
-
 export interface RuntimeOptions {
-  policy?: Partial<RuntimePolicy>;
   requestApproval?: (request: ApprovalRequest) => Promise<ApprovalDecision>;
   workspace: string;
+  sessionId?: string;
+  projectId?: string;
+  modelName?: string;
+  policy?: Partial<RuntimePolicy>;
   model: ModelClient;
   tools: ToolRegistry;
   onEvent: (event: RuntimeEvent) => void;
 }
 
-const system: Message = {
-  role: 'system',
-  content: '使用工具完成任务。算术题必须调用 calculator 并根据结果回答。用用户的语言回复，公式用 $ 或 $$ 包裹。',
-};
+const system = '使用工具完成任务。算术题必须调用 calculator 并根据结果回答。用用户的语言回复，公式用 $ 或 $$ 包裹。';
+
+const resumedSession = Symbol('resumedSession');
+
+export function prepareResume(workspace: string, sessionId: string) {
+  const session = replaySession(workspace, sessionId);
+  const model = session.state.model;
+  return {
+    model,
+    open(options: Omit<RuntimeOptions, 'workspace' | 'sessionId' | 'modelName'>) {
+      const prepared = { ...options, workspace, sessionId, modelName: model, [resumedSession]: session };
+      return new Runtime(prepared);
+    },
+  };
+}
 
 const repairableErrorCodes = new Set(['invalid_arguments', 'invalid_range', 'out_of_bounds']);
 const retryableErrorCodes = new Set(['tool_error', 'timeout', 'io_error', 'transient']);
@@ -82,20 +91,35 @@ function fingerprint(call: ToolCall) {
 }
 
 export class Runtime {
-  readonly state: SessionState = {
-    sessionId: randomUUID(), globalSummary: '', anchors: {}, lastCompactionSeq: 0,
-    recentMessages: [], toolHistory: [], checkpoints: [],
-    retry: { turn: 0, perFingerprint: {}, sessionTotal: 0 },
-  };
+  readonly state;
   private readonly policy: RuntimePolicy;
-  private readonly log: SessionLog;
-  private readonly grants = new Set<string>();
-  private readonly turns: { user: Message; seq: number; summaries: ToolCallSummary[] }[] = [];
-  private readonly pruneCandidates = new WeakMap<Message, { attemptId: string; placeholder: string }>();
+  private readonly log;
+  private readonly grants;
+  private readonly turns;
+  private readonly pruneCandidates;
+  private refreshOnResume: boolean;
+  private closed = false;
 
-  constructor(private readonly options: RuntimeOptions) {
+  constructor(options: RuntimeOptions);
+  constructor(private readonly options: RuntimeOptions & { [resumedSession]?: ReturnType<typeof replaySession> }) {
+    const session = options[resumedSession] ?? startSession(options);
     this.policy = { ...defaultPolicy, ...options.policy };
-    this.log = new SessionLog(options.workspace, this.state.sessionId);
+    this.state = session.state;
+    this.log = session.log;
+    this.grants = session.grants;
+    this.turns = session.turns;
+    this.pruneCandidates = session.pruneCandidates;
+    this.refreshOnResume = !!options[resumedSession];
+  }
+
+  static resume(options: RuntimeOptions & { sessionId: string }) {
+    return prepareResume(options.workspace, options.sessionId).open(options);
+  }
+
+  close() {
+    if (this.closed) return;
+    this.log.append({ type: 'session.end' });
+    this.closed = true;
   }
 
   getApprovalLevel() {
@@ -108,7 +132,8 @@ export class Runtime {
 
   private messages(): Message[] {
     const { globalSummary, anchors, recentMessages } = this.state;
-    const messages: Message[] = [system];
+    const content = [system, ...this.state.injectedExperiences.map(entry => '避坑经验：' + entry.avoidanceRule)].join('\n');
+    const messages: Message[] = [{ role: 'system', content }];
     if (globalSummary) messages.push({ role: 'system', content: '背景摘要：\n' + globalSummary });
     const entries = Object.entries(anchors).map(([key, value]) => key + '：\n' + value);
     if (entries.length) messages.push({ role: 'system', content: '状态锚点：\n' + entries.join('\n') });
@@ -116,9 +141,16 @@ export class Runtime {
   }
 
   private async refreshAnchors() {
-    this.state.anchors = await readAnchors(this.options.workspace);
-    for (const [key, value] of Object.entries(this.state.anchors)) {
-      this.options.onEvent({ type: 'anchor', key, value });
+    const anchors = await readAnchors(this.options.workspace);
+    for (const key of Object.keys(this.state.anchors)) {
+      if (!(key in anchors)) this.log.append({ type: 'anchor', key, value: '' });
+    }
+    this.state.anchors = anchors;
+    this.refreshOnResume = false;
+    for (const [key, value] of Object.entries(anchors)) {
+      const event = { type: 'anchor', key, value } as const;
+      this.log.append(event);
+      this.options.onEvent(event);
     }
   }
 
@@ -130,14 +162,21 @@ export class Runtime {
 
   private prune(boundary: number) {
     const history = this.state.recentMessages;
-    const attemptIds: string[] = [];
+    const placeholders: Record<string, string> = {};
     for (let i = 0; i < boundary; i++) {
       const candidate = this.pruneCandidates.get(history[i]);
       if (!candidate) continue;
-      history[i] = { ...history[i], content: candidate.placeholder };
-      attemptIds.push(candidate.attemptId);
+      const placeholder = prunePlaceholder(this.options.tools.getSchema(candidate.toolName), candidate.result);
+      this.pruneCandidates.delete(history[i]);
+      if (!placeholder) continue;
+      history[i] = { ...history[i], content: placeholder };
+      placeholders[candidate.attemptId] = placeholder;
     }
-    if (attemptIds.length) this.options.onEvent({ type: 'prune', attemptIds });
+    const attemptIds = Object.keys(placeholders);
+    if (attemptIds.length) {
+      this.log.append({ type: 'prune', attemptIds, placeholders });
+      this.options.onEvent({ type: 'prune', attemptIds });
+    }
   }
 
   private async compress() {
@@ -150,7 +189,7 @@ export class Runtime {
     if (level >= this.policy.compactionWatermark) {
       const summaries = this.turns.slice(0, count).flatMap(turn => turn.summaries);
       const baseSummary = await compact(this.options.model, this.state.globalSummary, history.slice(0, boundary), summaries);
-      const event = await this.log.append({ type: 'compaction', baseSummary, replayFromSeq: firstKept.seq });
+      const event = this.log.append({ type: 'compaction', baseSummary, replayFromSeq: firstKept.seq });
       this.state.globalSummary = baseSummary;
       this.state.lastCompactionSeq = event.seq;
       this.turns.splice(0, count);
@@ -172,29 +211,33 @@ export class Runtime {
     // Defer interactive prompts until arguments validate; definitive denials still short-circuit repair.
     if (!argsValid && outcome === 'ask' && requestApproval) return 'defer';
     const requested = { type: 'approval.requested' as const, ...request };
-    await this.log.append(requested);
+    this.log.append(requested);
     onEvent(requested);
     const decision: ApprovalDecision = outcome === 'ask' ? await requestApproval?.(request) ?? 'deny' : 'deny';
     const decided = { type: 'approval.decided' as const, ...request, decision };
-    await this.log.append(decided);
+    this.log.append(decided);
     if (decision === 'allow_session' && !request.dangerous) this.grants.add(request.toolName);
     onEvent(decided);
     return decision === 'deny' ? 'deny' : 'allow';
   }
 
   async turn(prompt: string): Promise<{ answer: string } | { error: string }> {
+    if (this.closed) return { error: '会话已关闭' };
     const turn = ++this.state.retry.turn;
     this.state.retry.perFingerprint = {};
     const { onEvent } = this.options;
     const user: Message = { role: 'user', content: prompt };
     const history = this.state.recentMessages;
-    history.push(user);
     try {
       const event = { type: 'turn.start', turn } as const;
+      const { seq } = this.log.append(event);
       onEvent(event);
-      const { seq } = await this.log.append(event);
+      this.injectExperiences(turn);
+      this.log.append({ type: 'message.user', turn, content: prompt });
+      history.push(user);
       this.turns.push({ user, seq, summaries: [] });
       const answer = await this.run(turn);
+      this.log.append({ type: 'turn.end', turn });
       onEvent({ type: 'turn.end', turn });
       return { answer };
     } catch (cause) {
@@ -202,9 +245,21 @@ export class Runtime {
       if (index >= 0) history.splice(index);
       if (this.turns.at(-1)?.user === user) this.turns.pop();
       const error = cause instanceof Error ? cause.message : String(cause);
+      this.log.append({ type: 'turn.end', turn, error });
       onEvent({ type: 'turn.end', turn, error });
       return { error };
     }
+  }
+
+  private injectExperiences(turn: number) {
+    const { workspace, tools, policy, onEvent } = this.options;
+    this.state.injectedExperiences = selectExperiences(
+      workspace, this.state.projectId, tools.definitions(), policy?.maxInjectedExperiences,
+    );
+    const ids = this.state.injectedExperiences.map(entry => entry.id);
+    if (!ids.length) return;
+    this.log.append({ type: 'experience.injection', turn, ids });
+    onEvent({ type: 'experience.injected', turn, ids });
   }
 
   private async run(turn: number) {
@@ -212,6 +267,7 @@ export class Runtime {
     const history = this.state.recentMessages;
     for (let step = 0; step < 12; step++) {
       await this.compress();
+      if (this.refreshOnResume) await this.refreshAnchors();
       const decide = () => model.decide({
         messages: this.messages(),
         tools: tools.definitions(),
@@ -228,8 +284,9 @@ export class Runtime {
           throw new Error('模型请求重试后仍失败：' + (cause instanceof Error ? cause.message : cause));
         }
       }
+      this.log.append({ type: 'message.assistant', turn, content: decision.content, toolCalls: decision.toolCalls });
       if (!decision.toolCalls?.length) {
-        history.push({ role: 'assistant', ...decision });
+        history.push({ role: 'assistant', content: decision.content, toolCalls: decision.toolCalls });
         return decision.content;
       }
       // Publish the assistant call and its final results together, after any repairs.
@@ -238,8 +295,7 @@ export class Runtime {
       for (const call of toolCalls) {
         const { result, attemptId } = await this.execute(turn, call);
         const message: Message = { role: 'tool', toolCallId: call.id, content: JSON.stringify(result) };
-        const placeholder = prunePlaceholder(tools.getSchema(call.name), result);
-        if (placeholder) this.pruneCandidates.set(message, { attemptId, placeholder });
+        this.pruneCandidates.set(message, { attemptId, toolName: call.name, result });
         replies.push(message);
       }
       history.push({ role: 'assistant', content: decision.content, toolCalls }, ...replies);
@@ -280,20 +336,27 @@ export class Runtime {
         };
         this.state.toolHistory.push(summary);
         this.turns.at(-1)?.summaries.push(summary);
+        this.log.append({
+          type: 'circuit.open', ...event, timestamp: summary.timestamp, result: circuit, scrubArgs: action === 'repair',
+        });
         onEvent({ type: 'circuit.open', ...event });
         return { result: circuit, attemptId };
       }
       if (action === 'retry' || !model.repair) continue;
       const { code, message, hint, validRange } = result.error;
+      this.log.append({ type: 'repair.start', ...event });
       onEvent({ type: 'repair.start', ...event });
       try {
         raw = await model.repair({
           tool: { name, description, parameters }, arguments: raw, error: { code, message, hint, validRange },
         });
       } catch {
+        const result = failure('repair_failed', '参数修复请求失败');
+        this.log.append({ type: 'repair.end', ...event, ok: false, result });
         onEvent({ type: 'repair.end', ...event, ok: false });
-        return { result: failure('repair_failed', '参数修复请求失败'), attemptId };
+        return { result, attemptId };
       }
+      this.log.append({ type: 'repair.end', ...event, ok: true });
       onEvent({ type: 'repair.end', ...event, ok: true });
     }
   }
@@ -302,6 +365,8 @@ export class Runtime {
     const { tools, workspace, onEvent } = this.options;
     const attemptId = randomUUID();
     const requestId = attemptId;
+    const info = { attemptId, turn, toolName: call.name, toolCallId: call.id };
+    this.log.append({ type: 'attempt.start', ...info, args: call.arguments });
     onEvent({ type: 'attempt.start', turn, attemptId, requestId, toolName: call.name });
     const start = performance.now();
     const prepared = tools.prepareCall(call.name, call.arguments);
@@ -344,16 +409,31 @@ export class Runtime {
       toolName: call.name, status: result.ok ? 'success' : 'failed',
       abstractResult: result.summary, timestamp: Date.now(),
     };
-    this.state.toolHistory.push(summary);
-    this.turns.at(-1)?.summaries.push(summary);
     const attempt: Attempt = {
       ...summary, attemptId, requestId, turn, sessionId: this.state.sessionId,
       durationMs: Math.round(performance.now() - start),
       spillPath: result.spillPath,
       error: result.ok ? undefined : result.error,
     };
+    this.log.append({
+      type: 'attempt.end', ...info, status: summary.status, summary: result.summary,
+      timestamp: summary.timestamp, durationMs: attempt.durationMs, result, spillPath: result.spillPath, error: attempt.error,
+    });
+    this.state.toolHistory.push(summary);
+    this.turns.at(-1)?.summaries.push(summary);
     await appendTrace(workspace, attempt);
     onEvent({ type: 'attempt.end', ...attempt });
+    if (!result.ok && result.error.code !== 'permission_denied') {
+      const updates = await recordFailure(workspace, this.state, call.name, result.error, this.options.model);
+      const demoted = new Set(updates.filter(update => update.reason === 'demoted').map(update => update.id));
+      if (demoted.size) {
+        this.state.injectedExperiences = this.state.injectedExperiences.filter(entry => !demoted.has(entry.id));
+      }
+      for (const update of updates) {
+        this.log.append(update);
+        onEvent(update);
+      }
+    }
     return { result, attemptId, executed: approval === 'allow' && prepared.ok };
   }
 }

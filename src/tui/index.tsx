@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Box, Static, Text, render, useApp, useInput } from 'ink';
 import Spinner from 'ink-spinner';
 import TextInput from 'ink-text-input';
 import { approvalLevels, type ApprovalRequest, type ApprovalDecision } from '../domain.js';
-import { approvalLabels, formatEvent, formatStatus } from '../render/events.js';
+import { approvalLabels, formatEvent, formatHistory, formatStatus } from '../render/events.js';
 import { renderMarkdown } from '../render/markdown.js';
 import type { Runtime, RuntimeEvent } from '../runtime/index.js';
 
@@ -50,7 +50,6 @@ function ApprovalPrompt({ request, decide }: PendingApproval) {
 function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: string }) {
   const { exit } = useApp();
   const [input, setInput] = useState('');
-  const [lines, setLines] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
   const [activity, setActivity] = useState('');
   const [tool, setTool] = useState<string>();
@@ -79,6 +78,8 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
       case 'prune':
       case 'compaction':
       case 'anchor':
+      case 'experience.injected':
+      case 'experience.updated':
         append(formatEvent(event));
         break;
       case 'attempt.start':
@@ -110,6 +111,8 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
       resolve(decision);
     } });
   })));
+  const [lines, setLines] = useState(() => formatHistory(runtime.state.globalSummary, runtime.state.recentMessages));
+  useEffect(() => () => runtime.close(), [runtime]);
 
   async function submit(value: string) {
     const prompt = value.trim();

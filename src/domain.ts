@@ -49,6 +49,27 @@ export interface ToolCallSummary {
   timestamp: number;
 }
 
+export interface ExperienceEntry {
+  id: string;
+  projectId: string;
+  toolName?: string;
+  errorPattern: string;
+  avoidanceRule: string;
+  status: 'recorded' | 'injectable';
+  hitCount: number;
+  seenSessions: string[];
+  lastSeen: number;
+}
+
+export interface ExperienceUpdate {
+  type: 'experience.updated';
+  id: string;
+  status: ExperienceEntry['status'];
+  toolName?: string;
+  errorPattern?: string;
+  reason?: 'created' | 'hit' | 'promoted' | 'demoted';
+}
+
 export const defaultPolicy = {
   maxRetriesPerFingerprint: 3,
   maxRetriesPerSession: 20,

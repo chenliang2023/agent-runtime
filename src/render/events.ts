@@ -1,5 +1,8 @@
+import { stripVTControlCharacters } from 'node:util';
 import type { ApprovalLevel } from '../domain.js';
+import type { Message } from '../model/index.js';
 import type { RuntimeEvent } from '../runtime/index.js';
+import { renderMarkdown } from './markdown.js';
 
 export const approvalLabels = {
   allow_once: '允许一次', allow_session: '本次会话总是允许', deny: '拒绝',
@@ -15,6 +18,11 @@ export function formatEvent(event: RuntimeEvent): string {
     case 'repair.start': return '正在修复 ' + event.toolName + ' 的参数';
     case 'repair.end': return event.toolName + (event.ok ? ' 参数修复完成' : ' 参数修复失败');
     case 'circuit.open': return event.toolName + ' 重试额度已用尽，已熔断';
+    case 'experience.injected': return '已注入 ' + event.ids.length + ' 条避坑经验';
+    case 'experience.updated': {
+      const status = event.status === 'injectable' ? '可注入' : '仅记录';
+      return '避坑经验 · ' + (event.toolName ?? event.id) + ' · ' + status;
+    }
     case 'attempt.start': return '正在执行 ' + event.toolName;
     case 'spill': return event.toolName + ' · 输出外溢至 ' + event.spillPath;
     case 'prune': return '微压缩 · 已折叠 ' + event.attemptIds.length + ' 条工具结果';
@@ -43,4 +51,13 @@ export function formatStatus(
   if (activeTool) status += '  ·  ' + activeTool;
   if (approvalLevel) status += '  ·  审批 ' + approvalLevel;
   return status;
+}
+
+export function formatHistory(globalSummary: string, messages: Message[]): string[] {
+  const lines = globalSummary ? ['背景摘要：' + renderMarkdown(globalSummary)] : [];
+  for (const message of messages) {
+    if (message.role === 'user') lines.push('› ' + stripVTControlCharacters(message.content));
+    if (message.role === 'assistant' && message.content) lines.push(renderMarkdown(message.content));
+  }
+  return lines;
 }
