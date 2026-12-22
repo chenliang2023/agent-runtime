@@ -66,6 +66,180 @@ test('a Turn streams the calculator result and records the Attempt', async () =>
   }]);
 });
 
+test('a Turn can complete more than twelve tool steps by default', async () => {
+  let steps = 0;
+  const { runtime } = await session(async ({ tools, messages }) => {
+    expect(tools.length).toBeGreaterThan(0);
+    if (steps === 13) return { content: JSON.parse(messages.at(-1)!.content).content };
+    const id = String(++steps);
+    return { content: '', toolCalls: [{ id, name: 'calculator', arguments: JSON.stringify({ expression: id }) }] };
+  });
+  expect(await runtime.turn('连续计算')).toEqual({ answer: '13' });
+  expect(runtime.state.toolHistory).toHaveLength(13);
+});
+
+test('the step cap finishes the last tool batch, streams one tool-free summary and replays the Turn', async () => {
+  let decisions = 0;
+  const calc = (id: string) => ({ id, name: 'calculator', arguments: JSON.stringify({ expression: id }) });
+  const decide: ModelClient['decide'] = async ({ messages, tools, onDelta }) => {
+    decisions++;
+    if (decisions === 1) return { content: '', toolCalls: [calc('1'), calc('2')] };
+    if (decisions === 2) {
+      expect(tools.length).toBeGreaterThan(0);
+      return { content: '', toolCalls: [calc('3'), calc('4')] };
+    }
+    expect(tools).toEqual([]);
+    expect(messages[0]).toMatchObject({ role: 'system', content: expect.stringContaining('阶段总结') });
+    expect(messages.map(message => message.role)).toEqual([
+      'system', 'user', 'assistant', 'tool', 'tool', 'assistant', 'tool', 'tool',
+    ]);
+    expect(JSON.parse(messages.at(-1)!.content).content).toBe('4');
+    onDelta('算到了 4');
+    return { content: '算到了 4' };
+  };
+  const { runtime, workspace, tools, events } = await session(decide, undefined, { policy: { maxStepsPerTurn: 2 } });
+  expect(await runtime.turn('计算')).toEqual({ answer: '算到了 4' });
+  expect(decisions).toBe(3);
+  expect(events.slice(-2)).toEqual([{ type: 'model.delta', delta: '算到了 4' }, { type: 'turn.end', turn: 1 }]);
+  expect(runtime.state.recentMessages).toHaveLength(8);
+  const resumed = Runtime.resume({ workspace, tools, sessionId: runtime.state.sessionId, model: { decide }, onEvent: () => {} });
+  expect(resumed.state.recentMessages).toEqual(runtime.state.recentMessages);
+  expect(resumed.state.toolHistory).toEqual(runtime.state.toolHistory);
+});
+
+test.each(['   ', '已读完', 'empty response'])('a tool-free summary handles %j without executing or logging stray calls', async content => {
+  let decisions = 0;
+  const call = { name: 'calculator', arguments: '{"expression":"42"}', id: 'calc' };
+  const { runtime, workspace, events } = await session(async () => {
+    if (++decisions === 1) return { content: '', toolCalls: [call] };
+    if (content === 'empty response') throw new Error('模型返回了空响应');
+    if (decisions > 2) return { content: '额外请求' };
+    return { content, toolCalls: [call] };
+  }, undefined, { policy: { maxStepsPerTurn: 1 } });
+  const result = await runtime.turn('计算');
+  expect(result).toEqual({
+    answer: content === '已读完' ? content : expect.stringMatching(/步数上限.*42.*保留/),
+  });
+  expect(decisions).toBe(content === 'empty response' ? 3 : 2);
+  expect(events.filter(event => event.type === 'model.retry')).toHaveLength(content === 'empty response' ? 1 : 0);
+  expect(runtime.state.toolHistory).toHaveLength(1);
+  const path = join(workspace, '.agent/sessions', runtime.state.sessionId + '.jsonl');
+  const entries = (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  expect(entries.at(-2)).toMatchObject({ type: 'message.assistant', content: runtime.state.recentMessages.at(-1)!.content });
+  expect(entries.at(-2)).not.toHaveProperty('toolCalls');
+});
+
+test('a compaction failure right before stage summary still preserves completed Turn progress', async () => {
+  let turn2Decisions = 0;
+  const decide: ModelClient['decide'] = async ({ messages, tools }) => {
+    if (!tools.length && messages[0].content.includes('压缩为新的背景摘要')) {
+      if (turn2Decisions > 0) throw new Error('compaction offline');
+      return { content: '目标：第一回合' };
+    }
+    if (messages.at(-1)?.content === '第一回合') return { content: '完成一' };
+    turn2Decisions++;
+    if (turn2Decisions === 1) {
+      return { content: '', toolCalls: [{ id: 'calc', name: 'calculator', arguments: '{"expression":"6*7"}' }] };
+    }
+    expect(tools).toEqual([]);
+    expect(JSON.parse(messages.at(-1)!.content).content).toBe('42');
+    return { content: '阶段总结：已算得 42' };
+  };
+  const { runtime, workspace, tools } = await session(decide, undefined, {
+    policy: { keepTurns: 1, compactionWatermark: 0, maxStepsPerTurn: 1 },
+  });
+  expect(await runtime.turn('第一回合')).toEqual({ answer: '完成一' });
+  expect(await runtime.turn('第二回合')).toEqual({ answer: '阶段总结：已算得 42' });
+  const resumed = Runtime.resume({ workspace, tools, sessionId: runtime.state.sessionId, model: { decide }, onEvent: () => {} });
+  expect(resumed.state.recentMessages).toEqual(runtime.state.recentMessages);
+  expect(resumed.state.recentMessages.at(-1)).toEqual({ role: 'assistant', content: '阶段总结：已算得 42' });
+});
+
+test('the third equivalent read in a Turn prompts a change and a new range continues normally', async () => {
+  const args = [
+    '{"path":"guide.md","endLine":1}',
+    ' { "endLine": 1, "path": "guide.md" } ',
+    '{"path":"guide.md","endLine":1}',
+    '{"path":"guide.md","startLine":2}',
+  ];
+  const results: string[] = [];
+  const { runtime, workspace } = await session(async ({ messages, tools }) => {
+    const last = messages.at(-1)!;
+    if (last.role === 'tool') results.push(JSON.parse(last.content).content);
+    if (!tools.length) return { content: '提前结束' };
+    if (results.length === args.length) return { content: results.at(-1)! };
+    const id = String(results.length);
+    return { content: '', toolCalls: [{ name: 'read_docs', id, arguments: args[results.length] }] };
+  });
+  await writeFile(join(workspace, 'guide.md'), 'first\nsecond');
+  expect(await runtime.turn('阅读')).toEqual({ answer: 'second' });
+  expect(results).toEqual(['first', 'first', expect.stringMatching(/^first.*参数.*直接作答/s), 'second']);
+});
+
+test('the repeat reminder never triggers a spurious Spill for tool output within budget', async () => {
+  const calls = ['1', '2', '3'].map(id => ({ id, name: 'calculator', arguments: '{"expression":"1234567890"}' }));
+  const { runtime, events } = await session(callTools(...calls), undefined, { policy: { defaultOutputBudget: 12 } });
+  const result = await runtime.turn('计算');
+  if ('error' in result) throw new Error(result.error);
+  expect(result.answer).toMatch(/^1234567890\n.*参数.*直接作答/);
+  expect(events.some(event => event.type === 'spill')).toBe(false);
+});
+
+test('the repeat reminder compares executed arguments even when Repair calls hide them from history', async () => {
+  const calls = ['1', '2', '3'].map(id => ({ id, name: 'calculator', arguments: '{}' }));
+  const repairs = ['1', '2', '2'];
+  const { runtime } = await session(callTools(...calls, {
+    id: '4', name: 'calculator', arguments: '{"expression":"2"}',
+  }), async () => JSON.stringify({ expression: repairs.shift() }));
+  expect(await runtime.turn('计算')).toEqual({ answer: expect.stringMatching(/^2.*连续.*参数.*直接作答/s) });
+  const replies = runtime.state.recentMessages.filter(message => message.role === 'tool');
+  expect(replies.slice(0, 3).map(reply => JSON.parse(reply.content).content)).toEqual(['1', '2', '2']);
+  expect(runtime.state.retry.sessionTotal).toBe(3);
+});
+
+test('the fourth matching read ends the Turn after its batch, with replayable results and no retries', async () => {
+  let decisions = 0;
+  const decide: ModelClient['decide'] = async ({ tools, messages }) => {
+    decisions++;
+    if (decisions === 5) {
+      expect(tools).toEqual([]);
+      expect(messages[0].content).toMatch(/重复.*阶段总结/);
+      expect(messages.slice(-2)).toMatchObject([{ toolCallId: '4' }, { toolCallId: 'last' }]);
+      return { content: '已停止重复读取' };
+    }
+    if (decisions > 5) return { content: '额外决策' };
+    const calls = [{ name: 'calculator', id: String(decisions), arguments: '{"expression":"1"}' }];
+    if (decisions === 4) calls.push({ name: 'calculator', id: 'last', arguments: '{"expression":"2"}' });
+    return { content: '', toolCalls: calls };
+  };
+  const { runtime, events, tools, workspace } = await session(decide);
+  expect(await runtime.turn('计算')).toEqual({ answer: '已停止重复读取' });
+  expect(decisions).toBe(5);
+  expect(events.some(event => event.type === 'circuit.open')).toBe(false);
+  expect(events.at(-1)).toEqual({ type: 'turn.end', turn: 1 });
+  expect(runtime.state.retry).toEqual({ turn: 1, perFingerprint: {}, sessionTotal: 0 });
+  expect(runtime.state.toolHistory.map(item => item.status)).toEqual(Array(5).fill('success'));
+  const resumed = Runtime.resume({ workspace, tools, sessionId: runtime.state.sessionId, model: { decide }, onEvent: () => {} });
+  expect(resumed.state.recentMessages).toEqual(runtime.state.recentMessages);
+  expect(resumed.state.recentMessages).toHaveLength(11);
+});
+
+test.each([
+  { name: 'todo', arguments: '{"action":"list"}', status: 'success' },
+  { name: 'calculator', arguments: '{}', status: 'failed' },
+])('a $status $name call breaks consecutive reads, as does a new Turn', async middle => {
+  const read = { name: 'calculator', arguments: '{"expression":"3"}' };
+  const calls = [read, read, middle, read, read].map((call, id) => ({
+    id: String(id), name: call.name, arguments: call.arguments,
+  }));
+  const { runtime } = await session(callTools(...calls), undefined, { policy: { approvalLevel: 'auto-edit' } });
+  for (const prompt of ['计算', '继续']) {
+    expect(await runtime.turn(prompt)).toEqual({ answer: '3' });
+    expect(runtime.state.toolHistory.at(-3)?.status).toBe(middle.status);
+    expect(JSON.stringify(runtime.state.recentMessages)).not.toContain('直接作答');
+  }
+});
+
 test('without a Repair call validation errors reach the model and the Trace Log', async () => {
   const { runtime, trace } = await session(async ({ messages }) => {
     if (messages.at(-1)?.role === 'user') return {

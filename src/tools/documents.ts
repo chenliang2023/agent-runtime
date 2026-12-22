@@ -1,5 +1,5 @@
 import { readdir, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ToolResult } from '../domain.js';
 import { failure } from './registry.js';
 
@@ -11,9 +11,41 @@ interface DocQuery {
 
 const docExtension = /\.(md|mdx|txt|rst|adoc|markdown)$/i;
 
-function isWorkspaceDoc(root: string, path: string) {
+// Keep the source range available to L1 without serializing it into tool replies.
+const source = Symbol('source');
+type DocResult = ToolResult & { [source]?: { path: string; logical: string; startLine: number; totalLines: number } };
+
+function inside(root: string, path: string) {
   const local = relative(root, path);
-  return local !== '..' && !local.startsWith('..' + sep) && !isAbsolute(local) && docExtension.test(path);
+  return local !== '..' && !local.startsWith('..' + sep) && !isAbsolute(local);
+}
+
+function isWorkspaceDoc(root: string, path: string) {
+  return inside(root, path) && docExtension.test(path);
+}
+
+export async function readSpillRange(workspace: string, raw: string, result: DocResult) {
+  const root = await realpath(workspace).catch(() => resolve(workspace));
+  const directory = join(root, '.agent', 'spill');
+  const spill = await realpath(directory).catch(() => directory);
+  if (result.ok) {
+    const file = result[source];
+    return file && (inside(directory, file.logical) || inside(spill, file.path)) ? file : undefined;
+  }
+  // Validation can fail before readDocs runs, or the requested file can be missing.
+  let path: unknown;
+  try {
+    path = JSON.parse(raw)?.path;
+  } catch {
+    return;
+  }
+  if (typeof path !== 'string') return;
+  const resolved = resolve(root, path);
+  if (inside(directory, resolved) || inside(resolve(workspace, '.agent', 'spill'), resolve(workspace, path))) {
+    return 'error' as const;
+  }
+  const actual = await realpath(resolved).catch(() => realpath(dirname(resolved))).catch(() => undefined);
+  if (actual && inside(spill, actual)) return 'error' as const;
 }
 
 async function listDocs(root: string, folder = ''): Promise<string[]> {
@@ -28,7 +60,7 @@ async function listDocs(root: string, folder = ''): Promise<string[]> {
   return files.sort();
 }
 
-export async function readDocs(workspace: string, query: DocQuery): Promise<ToolResult> {
+export async function readDocs(workspace: string, query: DocQuery): Promise<DocResult> {
   const root = await realpath(workspace);
   if (!query.path) {
     const files = await listDocs(root);
@@ -56,5 +88,8 @@ export async function readDocs(workspace: string, query: DocQuery): Promise<Tool
       validRange, hint: '请确保 1 ≤ startLine ≤ endLine ≤ ' + lines.length,
     });
   }
-  return { ok: true, summary: relative(root, path), content: lines.slice(startLine - 1, endLine).join('\n') };
+  return {
+    ok: true, summary: relative(root, path), content: lines.slice(startLine - 1, endLine).join('\n'),
+    [source]: { path, logical: resolved, startLine, totalLines: lines.length },
+  };
 }

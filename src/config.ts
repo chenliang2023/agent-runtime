@@ -28,7 +28,7 @@ export function loadRuntimePolicy(workspace: string, options: PolicyOptions = {}
   const environment: Record<string, string | number> = {};
   for (const key of Object.keys(defaultPolicy)) {
     const value = env['AGENT_' + key.replace(/[A-Z]/g, '_$&').toUpperCase()];
-    if (value !== undefined) environment[key] = key === 'approvalLevel' ? value : Number(value);
+    if (value !== undefined) environment[key] = key === 'approvalLevel' || !value.trim() ? value : Number(value);
   }
   const overrides = Object.fromEntries(Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined));
   const policy = { ...defaultPolicy, ...file, ...environment, ...overrides };
@@ -43,6 +43,10 @@ export function loadRuntimePolicy(workspace: string, options: PolicyOptions = {}
     } else if (key === 'pruneWatermark' || key === 'compactionWatermark') {
       if (typeof value !== 'number' || !(value > 0 && value <= 1)) {
         throw new Error(key + ' 必须大于 0 且不超过 1');
+      }
+    } else if (key === 'maxStepsPerTurn') {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        throw new Error('maxStepsPerTurn 必须是非负安全整数');
       }
     } else if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
       throw new Error(key + ' 必须是正整数');
