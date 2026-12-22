@@ -23,6 +23,22 @@ test('the Tool Registry validates the advertised schema and catches handler erro
   });
 });
 
+test('the Tool Registry passes the request ID to the handler after validation', async () => {
+  const tools = new ToolRegistry();
+  const ids: (string | undefined)[] = [];
+  tools.registerTool({
+    name: 'lookup', kind: 'readonly', risk: 'read', description: 'lookup', parameters: { type: 'object' },
+    handler: (_, context) => {
+      ids.push(context?.requestId);
+      return { ok: true, summary: 'done', content: 'done' };
+    },
+  });
+  await tools.executeCall('lookup', 'null', { requestId: 'invalid' });
+  await tools.executeCall('lookup', '{}', { requestId: 'first' });
+  await tools.execute('lookup', {}, { requestId: 'second' });
+  expect(ids).toEqual(['first', 'second']);
+});
+
 test('read-only providers expose structured mock data and can be replaced', async () => {
   const tools = createTools('.');
   const query = { query: 'Ink' };
@@ -61,6 +77,20 @@ test('read_docs lists docs and reads inclusive lines within the workspace only',
   for (const path of ['../nonexistent.md', '..', '../private.md', 'link/private.md', join(root, '../private.md')]) {
     expect(await tools.execute('read_docs', { path })).toMatchObject({ ok: false, error: { code: 'invalid_path' } });
   }
+});
+
+test('read_docs suggests valid lines and candidate files for out-of-bound errors', async () => {
+  const root = await workspace();
+  await writeFile(join(root, 'guide.md'), 'one\ntwo');
+  const tools = createTools(root);
+  for (const range of [{ startLine: 2, endLine: 1 }, { endLine: 3 }]) {
+    expect(await tools.execute('read_docs', { path: 'guide.md', ...range })).toMatchObject({
+      ok: false, error: { code: 'invalid_range', validRange: '1–2', hint: expect.stringContaining('endLine') },
+    });
+  }
+  expect(await tools.execute('read_docs', { path: 'missing.md' })).toMatchObject({
+    ok: false, error: { code: 'not_found', hint: expect.stringContaining('guide.md') },
+  });
 });
 
 test('todo changes persist across Tool Registries and invalid updates preserve the file', async () => {

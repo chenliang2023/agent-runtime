@@ -19,9 +19,32 @@ export type ToolResult =
   | { ok: true; summary: string; content: string }
   | { ok: false; summary: string; error: ToolError };
 
+export const approvalLevels = ['read-only', 'ask', 'auto-edit', 'full-auto'] as const;
+export type ApprovalLevel = typeof approvalLevels[number];
+export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
+
+export interface AttemptRef {
+  turn: number;
+  attemptId: string;
+  toolName: string;
+}
+
+export interface ApprovalRequest extends AttemptRef {
+  args: unknown;
+  risk: ToolSchema['risk'];
+  level: ApprovalLevel;
+  dangerous: boolean;
+}
+
+export interface Checkpoint {
+  turn: number;
+  toolName: string;
+  args: unknown;
+}
+
 export interface ToolCallSummary {
   toolName: string;
-  status: 'success' | 'failed';
+  status: 'success' | 'failed' | 'interrupted' | 'circuit_open';
   abstractResult: string;
   timestamp: number;
 }
@@ -36,7 +59,7 @@ export const defaultPolicy = {
   keepTurns: 3,
   defaultOutputBudget: 4_000,
   maxInjectedExperiences: 5,
-  approvalLevel: 'ask' as 'read-only' | 'ask' | 'auto-edit' | 'full-auto',
+  approvalLevel: 'ask' as ApprovalLevel,
 };
 
 export type RuntimePolicy = typeof defaultPolicy;

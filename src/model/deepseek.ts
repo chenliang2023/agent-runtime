@@ -25,6 +25,18 @@ export function deepSeek(model: string): ModelClient {
     maxRetries: 0, // The Runtime owns the single retry for each decision.
   });
   return {
+    async repair(request) {
+      const { choices } = await client.chat.completions.create({
+        model, response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: '根据工具定义和错误修正参数。仅输出修正后的 JSON 参数对象。' },
+          { role: 'user', content: JSON.stringify(request) },
+        ],
+      });
+      const choice = choices[0];
+      if (choice?.finish_reason !== 'stop' || !choice.message.content) throw new Error('参数修复未完成');
+      return choice.message.content;
+    },
     async decide({ messages, tools, onDelta }) {
       const stream = client.chat.completions.stream({
         model, messages: messages.map(toMessage),

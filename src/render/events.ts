@@ -1,7 +1,20 @@
+import type { ApprovalLevel } from '../domain.js';
 import type { RuntimeEvent } from '../runtime/index.js';
+
+export const approvalLabels = {
+  allow_once: '允许一次', allow_session: '本次会话总是允许', deny: '拒绝',
+};
 
 export function formatEvent(event: RuntimeEvent): string {
   switch (event.type) {
+    case 'approval.requested': {
+      const warning = event.dangerous ? ' · 危险命令，请仔细核对' : '';
+      return event.toolName + ' · ' + event.risk + warning + '\n' + JSON.stringify(event.args);
+    }
+    case 'approval.decided': return event.toolName + ' · ' + approvalLabels[event.decision];
+    case 'repair.start': return '正在修复 ' + event.toolName + ' 的参数';
+    case 'repair.end': return event.toolName + (event.ok ? ' 参数修复完成' : ' 参数修复失败');
+    case 'circuit.open': return event.toolName + ' 重试额度已用尽，已熔断';
     case 'attempt.start': return '正在执行 ' + event.toolName;
     case 'attempt.end': {
       const result = event.error ? '失败：' + event.error.message : event.abstractResult;
@@ -14,7 +27,8 @@ export function formatEvent(event: RuntimeEvent): string {
   }
 }
 
-export function formatStatus(model: string, messages: number, activeTool?: string) {
+export function formatStatus(model: string, messages: number, activeTool?: string, approvalLevel?: ApprovalLevel) {
   const status = model + '  ·  上下文 ' + messages + ' 条消息';
-  return activeTool ? status + '  ·  ' + activeTool : status;
+  const tool = activeTool ? '  ·  ' + activeTool : '';
+  return status + tool + (approvalLevel ? '  ·  审批 ' + approvalLevel : '');
 }
