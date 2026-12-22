@@ -1,0 +1,50 @@
+import OpenAI from 'openai';
+import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
+import type { Message, ModelClient } from './index.js';
+
+function toMessage(message: Message): ChatCompletionMessageParam {
+  if (message.role === 'tool') {
+    return { role: 'tool', tool_call_id: message.toolCallId, content: message.content };
+  }
+  if (message.role === 'assistant') {
+    return {
+      role: 'assistant', content: message.content || null,
+      tool_calls: message.toolCalls?.length ? message.toolCalls.map(({ id, name, arguments: args }) => ({
+        type: 'function', id, function: { name, arguments: args },
+      })) : undefined,
+    };
+  }
+  return message;
+}
+
+export function deepSeek(model: string): ModelClient {
+  const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
+  if (!apiKey) throw new Error('请在环境变量或 .env 中设置 DEEPSEEK_API_KEY');
+  const client = new OpenAI({
+    apiKey, baseURL: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com',
+    maxRetries: 0, // The Runtime owns the single retry for each decision.
+  });
+  return {
+    async decide({ messages, tools, onDelta }) {
+      const stream = client.chat.completions.stream({
+        model, messages: messages.map(toMessage),
+        tools: tools.length ? tools.map(({ name, description, parameters }) => ({
+          type: 'function', function: { name, description, parameters },
+        })) : undefined,
+      });
+      stream.on('content.delta', ({ delta }) => onDelta(delta));
+      const { choices } = await stream.finalChatCompletion();
+      const choice = choices[0];
+      if (!choice) throw new Error('模型未返回有效响应');
+      const { message, finish_reason: reason } = choice;
+      if (reason !== 'stop' && reason !== 'tool_calls') throw new Error('模型响应中断：' + reason);
+      const toolCalls = message.tool_calls?.map(call => {
+        if (call.type !== 'function') throw new Error('不支持的工具类型');
+        return { id: call.id, name: call.function.name, arguments: call.function.arguments };
+      });
+      const content = message.content ?? '';
+      if (!content && !toolCalls?.length) throw new Error('模型返回了空响应');
+      return { content, toolCalls: toolCalls?.length ? toolCalls : undefined };
+    },
+  };
+}
