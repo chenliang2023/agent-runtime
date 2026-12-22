@@ -71,6 +71,7 @@ export interface ExperienceUpdate {
 }
 
 export const defaultPolicy = {
+  maxStepsPerTurn: 0,
   maxRetriesPerFingerprint: 3,
   maxRetriesPerSession: 20,
   windowTokens: 128_000,

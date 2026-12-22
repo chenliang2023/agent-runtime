@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, onTestFinished, test } from 'vitest';
@@ -55,10 +55,11 @@ test('tool arguments can reach the high Watermark between two decisions in one T
 test.each([
   { budget: 4_000, outputBudget: undefined },
   { budget: 160, outputBudget: 160 },
+  { budget: 91, outputBudget: 91 },
   { budget: 24, outputBudget: 24 },
 ])('Spill keeps both ends and a path at a $budget character budget', async ({ budget, outputBudget }) => {
-  const padding = '\u{20000}'.repeat(budget / 4);
-  const original = 'HEAD' + padding + 'MIDDLE' + padding + 'TAIL';
+  const padding = '\u{20000}'.repeat(Math.floor(budget / 4));
+  const original = 'HEAD' + padding + '\r\nMIDDLE\n' + padding + 'TAIL';
   const { runtime, tools, events, workspace } = await session(async ({ messages }) => {
     const last = messages.at(-1)!;
     if (last.role === 'tool') return { content: last.content };
@@ -78,13 +79,132 @@ test.each([
   expect(trace.spillPath).toBe(spillPath);
   expect(await readFile(join(workspace, spillPath), 'utf8')).toBe(original);
   expect(content).toMatch(/^HEAD.*TAIL$/s);
-  if (budget > spillPath.length) expect(content).toContain(spillPath);
+  if (budget >= spillPath.length + 2) {
+    expect(content).toContain(spillPath);
+    expect(content).toMatch(/共 3 行.*read_docs.*startLine.*endLine/);
+  }
   expect(content).not.toMatch(/[\uD800-\uDFFF]/u);
   expect(content.length).toBeLessThanOrEqual(budget);
   expect(result.answer).not.toContain('MIDDLE');
   expect(events).toContainEqual({
     type: 'spill', attemptId: trace.attemptId, toolName: 'inspect', spillPath, originalChars: original.length, budget,
   });
+});
+
+async function documentSession(budget: number) {
+  const run = await session(async ({ messages }) => {
+    const last = messages.at(-1)!;
+    if (last.role === 'tool') return { content: last.content };
+    return { content: '', toolCalls: [{ name: 'read_docs', id: 'read', arguments: last.content }] };
+  }, { defaultOutputBudget: budget });
+  async function read(query: { path: string; startLine?: number; endLine?: number }) {
+    const result = await run.runtime.turn(JSON.stringify(query));
+    if ('error' in result) throw new Error(result.error);
+    return JSON.parse(result.answer);
+  }
+  return { ...run, read };
+}
+
+test.each([
+  { startLine: undefined, endLine: undefined },
+  { startLine: 5, endLine: 15 },
+])('read_docs returns complete lines from a Spill starting at $startLine without another Spill', async range => {
+  const lines = Array.from({ length: 20 }, (_, index) => String(index + 1).padStart(2, '0') + 'x'.repeat(28));
+  const budget = 160;
+  const { runtime, workspace, events, read } = await documentSession(budget);
+  await writeFile(join(workspace, 'doc.md'), lines.join('\r\n'));
+  const { spillPath } = await read({ path: 'doc.md' });
+  const path = range.startLine ? join(workspace, spillPath) : './docs/../' + spillPath;
+  const result = await read({ path, ...range });
+  expect(result.ok).toBe(true);
+  expect(result.spillPath).toBeUndefined();
+  expect(result.content.length).toBeLessThanOrEqual(budget);
+  const returned = result.content.split('\n');
+  const notice = returned.pop();
+  const start = range.startLine ?? 1;
+  expect(returned.length).toBeGreaterThan(0);
+  expect(returned).toEqual(lines.slice(start - 1, start - 1 + returned.length));
+  expect(notice).toContain(start + '–' + (start + returned.length - 1) + ' 行');
+  expect(notice).toMatch(/共 20 行.*startLine.*endLine/);
+  expect(events.filter(event => event.type === 'spill')).toHaveLength(1);
+  const files = await readdir(join(workspace, '.agent/spill', runtime.state.sessionId));
+  expect(files).toHaveLength(1);
+});
+
+test.each([96, 24, 1])('a linked Spill with an oversized line stays within %i characters', async budget => {
+  const { workspace, events, read } = await documentSession(budget);
+  const directory = join(workspace, '.agent/spill');
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'long.txt'), 'first\r\nA' + '\u{20000}'.repeat(90) + '\r\nlast');
+  await symlink(directory, join(workspace, 'alias'), 'junction');
+  const result = await read({ path: 'alias/long.txt', startLine: 2, endLine: 2 });
+  expect(result.ok).toBe(true);
+  expect(result.content).toMatch(/^A/);
+  expect(result.content).not.toMatch(/[\uD800-\uDFFF]/u);
+  expect(result.content.length).toBeLessThanOrEqual(budget);
+  if (budget > 24) expect(result.content).toMatch(/2–2 行.*共 3 行.*startLine.*endLine/);
+  expect(result.spillPath).toBeUndefined();
+  expect(events.some(event => event.type === 'spill')).toBe(false);
+  expect(await readdir(directory)).toEqual(['long.txt']);
+});
+
+test.each([160, 32])('the third read of a Spill at budget %i keeps its line range notice alongside the repeat reminder', async budget => {
+  const { workspace, runtime, events } = await session(async ({ messages }) => {
+    const last = messages.at(-1)!;
+    if (last.role === 'tool') return { content: last.content };
+    const toolCalls = ['a', 'b', 'c'].map(id => ({
+      id, name: 'read_docs', arguments: '{"path":".agent/spill/data.txt"}',
+    }));
+    return { content: '', toolCalls };
+  }, { defaultOutputBudget: budget });
+  await mkdir(join(workspace, '.agent/spill'), { recursive: true });
+  await writeFile(join(workspace, '.agent/spill/data.txt'), 'row\n'.repeat(80));
+  const result = await runtime.turn('读取');
+  if ('error' in result) throw new Error(result.error);
+  const { content, spillPath } = JSON.parse(result.answer);
+  expect(spillPath).toBeUndefined();
+  expect(content).toMatch(/^row\n.*1–\d+ 行，共 81 行.*参数.*直接作答/s);
+  if (budget >= 160) expect(content).toContain('startLine/endLine');
+  expect(events.some(event => event.type === 'spill')).toBe(false);
+});
+
+test('a symlinked session directory inside .agent/spill does not trigger nested Spill', async () => {
+  const { runtime, workspace, events, read } = await documentSession(160);
+  const target = join(workspace, 'external-spill');
+  await mkdir(target, { recursive: true });
+  await mkdir(join(workspace, '.agent/spill'), { recursive: true });
+  await symlink(target, join(workspace, '.agent/spill', runtime.state.sessionId), 'junction');
+  await writeFile(join(workspace, 'doc.md'), Array.from({ length: 20 }, (_, i) => `line-${i + 1}-` + 'x'.repeat(20)).join('\n'));
+  const first = await read({ path: 'doc.md' });
+  expect(first.spillPath).toBeDefined();
+  const second = await read({ path: first.spillPath });
+  expect(second.ok).toBe(true);
+  expect(second.spillPath).toBeUndefined();
+  expect(second.content).toMatch(/1–\d+ 行，共 20 行.*startLine\/endLine/);
+  expect(events.filter(event => event.type === 'spill')).toHaveLength(1);
+  expect(await readdir(target)).toHaveLength(1);
+});
+
+test('read_docs bounds errors for existing and missing Spill paths in place', async () => {
+  const { workspace, events, read } = await documentSession(4);
+  const directory = join(workspace, '.agent/spill');
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'one.txt'), 'one');
+  await symlink(directory, join(workspace, 'alias'), 'junction');
+  for (const query of [
+    { path: 'alias/one.txt', startLine: 2 },
+    { path: 'alias/missing.txt' },
+    { path: '.agent/spill/missing.txt' },
+    { path: '.agent/spill/one.txt', startLine: 0 },
+  ]) {
+    const result = await read(query);
+    expect(result.ok).toBe(false);
+    expect(result.error.message.length).toBeLessThanOrEqual(4);
+    expect(result.summary).toBe(result.error.message);
+    expect(result.spillPath).toBeUndefined();
+  }
+  expect(events.some(event => event.type === 'spill')).toBe(false);
+  expect(await readdir(directory)).toEqual(['one.txt']);
 });
 
 async function failedRead(message: string, outputBudget?: number) {

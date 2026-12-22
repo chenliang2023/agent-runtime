@@ -21,6 +21,7 @@
 
 | 配置键 | 默认值 | 环境变量 | 含义 |
 | --- | ---: | --- | --- |
+| `maxStepsPerTurn` | 0 | `AGENT_MAX_STEPS_PER_TURN` | 每回合的模型决策步数上限，0 表示不限制 |
 | `maxRetriesPerFingerprint` | 3 | `AGENT_MAX_RETRIES_PER_FINGERPRINT` | 同一回合同一参数指纹的自愈次数上限 |
 | `maxRetriesPerSession` | 20 | `AGENT_MAX_RETRIES_PER_SESSION` | 会话自愈次数上限 |
 | `windowTokens` | 128000 | `AGENT_WINDOW_TOKENS` | 模型上下文窗口的 token 数 |
@@ -39,8 +40,10 @@
 
 ## 校验与运行行为
 
-- 配置文件须为 JSON 对象。未知字段和无效 JSON 会报错。数值字段在 JSON 中使用数字，环境变量中的数值由加载器转换。
-- 配置文件和环境变量中，除水位和审批级别外，所有字段均须为正的安全整数。`toolTimeoutMs` 最大为 2147483647 毫秒。超时会触发工具的 `AbortSignal`，并返回 `timeout`。只读工具超时后会在指纹和会话额度内重试，额度耗尽时返回 `circuit_open`。变更工具超时后直接返回错误。
+- 配置文件须为 JSON 对象。未知字段和无效 JSON 会报错。数值字段在 JSON 中使用数字，环境变量中的数值由加载器转换，空字符串或纯空白会报错。
+- `maxStepsPerTurn` 须为非负安全整数。一次决策调用多个工具也只算一步。设置正数后，若最后一步仍有工具调用，运行时会执行完这批工具，保留结果，再让模型用一次无工具回复给出阶段总结。模型直接作答时，回合正常结束。
+- 同一回合内，连续 3 次用相同参数成功调用同一只读工具时，运行时会提醒模型更换参数或直接作答。第 4 次仍重复时，运行时保留进度并请求一次无工具阶段总结。重复读取不消耗自愈额度。
+- 配置文件和环境变量中，除 `maxStepsPerTurn`、水位和审批级别外，所有字段均须为正的安全整数。`toolTimeoutMs` 最大为 2147483647 毫秒。超时会触发工具的 `AbortSignal`，并返回 `timeout`。只读工具超时后会在指纹和会话额度内重试，额度耗尽时返回 `circuit_open`。变更工具超时后直接返回错误。
 - `outputReserveTokens < windowTokens`，且 `0 < pruneWatermark < compactionWatermark <= 1`。状态行水位为估算的输入 token 数除以 `windowTokens - outputReserveTokens`。按默认配置，可用窗口为 120000 个 token，66000 和 90000 分别达到微压缩和压缩阈值。
 - 通过程序传入 `policy` 时，`pruneWatermark` 或 `compactionWatermark` 可设为 `0`，让保留窗口之外的历史立即参与对应压缩。`maxInjectedExperiences: 0` 可关闭经验注入。
 - 新记录会让非空轨迹文件超过字节上限时，先轮转再写入。单条超大记录会完整写入空文件。`traceMaxFiles` 为 1 时仅保留当前文件。

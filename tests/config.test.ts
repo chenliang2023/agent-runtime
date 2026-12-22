@@ -39,6 +39,37 @@ test('policy combines defaults, workspace, environment and overrides in order', 
   expect(formatStatus('model', 1, undefined, runtime.watermarkStatus(40))).toMatch(/10%.*微压缩/);
 });
 
+test('maxStepsPerTurn defaults to unlimited and accepts zero or a positive cap at each layer', async () => {
+  const dir = await workspace();
+  expect(loadRuntimePolicy(dir, { env: {} }).maxStepsPerTurn).toBe(0);
+  for (const [maxStepsPerTurn, envLimit] of [[0, 15], [15, 0]]) {
+    await writeFile(join(dir, '.agent/config.json'), JSON.stringify({ maxStepsPerTurn }));
+    expect(loadRuntimePolicy(dir, { env: {} }).maxStepsPerTurn).toBe(maxStepsPerTurn);
+    const env = { AGENT_MAX_STEPS_PER_TURN: String(envLimit) };
+    expect(loadRuntimePolicy(dir, { env }).maxStepsPerTurn).toBe(envLimit);
+    expect(loadRuntimePolicy(dir, { env, overrides: { maxStepsPerTurn } }).maxStepsPerTurn).toBe(maxStepsPerTurn);
+  }
+});
+
+test('maxStepsPerTurn rejects invalid numbers, JSON strings and blank environment values', async () => {
+  const dir = await workspace();
+  const path = join(dir, '.agent/config.json');
+  await writeFile(path, '{"maxStepsPerTurn":"0"}');
+  expect(() => loadRuntimePolicy(dir, { env: {} })).toThrow(/maxStepsPerTurn/);
+  for (const maxStepsPerTurn of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await writeFile(path, JSON.stringify({ maxStepsPerTurn }));
+    expect(() => loadRuntimePolicy(dir, { env: {} })).toThrow(/maxStepsPerTurn/);
+  }
+  await writeFile(path, '{}');
+  for (const maxStepsPerTurn of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity]) {
+    expect(() => loadRuntimePolicy(dir, { overrides: { maxStepsPerTurn } })).toThrow(/maxStepsPerTurn/);
+  }
+  for (const value of ['-1', '1.5', '9007199254740992', 'no', '', '   ']) {
+    const env = { AGENT_MAX_STEPS_PER_TURN: value };
+    expect(() => loadRuntimePolicy(dir, { env })).toThrow(/maxStepsPerTurn/);
+  }
+});
+
 test('undefined overrides preserve values from earlier policy layers', async () => {
   const dir = await workspace();
   await writeFile(join(dir, '.agent/config.json'), '{"traceMaxFiles":8}');

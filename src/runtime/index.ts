@@ -6,11 +6,12 @@ import type {
   ToolCallSummary, ToolError, ToolResult, ToolSchema,
 } from '../domain.js';
 import { recordFailure, selectExperiences } from '../exp/index.js';
-import type { Message, ModelClient, ToolCall } from '../model/index.js';
+import type { Decision, Message, ModelClient, ToolCall } from '../model/index.js';
 import { readAnchors } from '../store/anchors.js';
 import { replaySession, startSession, type CompactionEvent } from '../store/session.js';
 import { spillOutput } from '../store/spill.js';
 import { appendTrace, type Attempt } from '../store/trace.js';
+import { readSpillRange } from '../tools/documents.js';
 import { failure, type ToolRegistry } from '../tools/registry.js';
 import { approvalOutcome, dangerousCommand } from './approval.js';
 import { compact, estimateTokens, prunePlaceholder } from './context.js';
@@ -68,6 +69,11 @@ export function prepareResume(workspace: string, sessionId: string) {
 
 const repairableErrorCodes = new Set(['invalid_arguments', 'invalid_range', 'out_of_bounds']);
 const retryableErrorCodes = new Set(['tool_error', 'timeout', 'io_error', 'transient']);
+
+interface ReadStreak {
+  key: string;
+  count: number;
+}
 
 function recovery(error: ToolError, kind: ToolSchema['kind'], executed: boolean) {
   const { code, hint, validRange, retryable } = error;
@@ -133,9 +139,9 @@ export class Runtime {
     this.policy.approvalLevel = level;
   }
 
-  private messages(): Message[] {
+  private messages(instruction = system): Message[] {
     const { globalSummary, anchors, recentMessages } = this.state;
-    const content = [system, ...this.state.injectedExperiences.map(entry => '避坑经验：' + entry.avoidanceRule)].join('\n');
+    const content = [instruction, ...this.state.injectedExperiences.map(entry => '避坑经验：' + entry.avoidanceRule)].join('\n');
     const messages: Message[] = [{ role: 'system', content }];
     if (globalSummary) messages.push({ role: 'system', content: '背景摘要：\n' + globalSummary });
     const entries = Object.entries(anchors).map(([key, value]) => key + '：\n' + value);
@@ -286,20 +292,36 @@ export class Runtime {
     onEvent({ type: 'experience.injected', turn, ids });
   }
 
-  private async decide(signal: AbortSignal) {
+  private fallbackSummary(reason: string) {
+    const completed = (this.turns.at(-1)?.summaries ?? [])
+      .map(item => item.toolName + '（' + item.abstractResult.replace(/\s+/g, ' ').slice(0, 60) + '）');
+    const progress = completed.length ? '已完成：' + completed.slice(-5).join('；') + '。' : '';
+    return { content: '阶段总结：' + reason + '。' + progress + '已保留本回合的工具结果，可在下一回合继续。' };
+  }
+
+  private async decide(signal: AbortSignal, summaryReason?: string): Promise<Decision> {
     const { model, tools, onEvent } = this.options;
+    const instruction = summaryReason
+      ? summaryReason + '。请用用户的语言给出阶段总结，说明已完成的工作和待办，直接作答，不再调用工具。'
+      : system;
+    const fallback = summaryReason ? this.fallbackSummary(summaryReason) : undefined;
     for (let retry = 0; ; retry++) {
       let streaming = true;
       try {
-        return await abortable(signal, () => model.decide({
-          signal, messages: this.messages(), tools: tools.definitions(),
+        const decision = await abortable(signal, () => model.decide({
+          signal, messages: this.messages(instruction), tools: summaryReason ? [] : tools.definitions(),
           onDelta: delta => {
             if (streaming && !signal.aborted) onEvent({ type: 'model.delta', delta });
           },
         }));
+        if (!fallback) return decision;
+        return decision.content.trim() ? { content: decision.content } : fallback;
       } catch (cause) {
         signal.throwIfAborted();
-        if (retry) throw new Error('模型请求重试后仍失败：' + (cause instanceof Error ? cause.message : cause));
+        if (retry) {
+          if (fallback) return fallback;
+          throw new Error('模型请求重试后仍失败：' + (cause instanceof Error ? cause.message : cause));
+        }
         onEvent({ type: 'model.retry' });
       } finally {
         streaming = false;
@@ -309,11 +331,18 @@ export class Runtime {
 
   private async run(turn: number, signal: AbortSignal) {
     const history = this.state.recentMessages;
-    for (let step = 0; step < 12; step++) {
+    let previousRead: ReadStreak | undefined;
+    let summaryReason: string | undefined;
+    for (let step = 1; ; step++) {
       signal.throwIfAborted();
-      await this.compress(signal);
+      try {
+        await this.compress(signal);
+      } catch (cause) {
+        signal.throwIfAborted();
+        if (!summaryReason) throw cause;
+      }
       if (this.refreshOnResume) await this.refreshAnchors();
-      const decision = await this.decide(signal);
+      const decision = await this.decide(signal, summaryReason);
       signal.throwIfAborted();
       this.log.append({ type: 'message.assistant', turn, content: decision.content, toolCalls: decision.toolCalls });
       if (!decision.toolCalls?.length) {
@@ -324,14 +353,16 @@ export class Runtime {
       const toolCalls = decision.toolCalls.map(call => ({ ...call }));
       const replies: Message[] = [];
       for (const call of toolCalls) {
-        const { result, attemptId } = await this.execute(turn, call, signal);
+        const { result, attemptId, read } = await this.execute(turn, call, signal, previousRead);
+        previousRead = read;
+        if (read?.count === 4) summaryReason = '相同的只读调用在提醒后仍然重复';
         const message: Message = { role: 'tool', toolCallId: call.id, content: JSON.stringify(result) };
         this.pruneCandidates.set(message, { attemptId, toolName: call.name, result });
         replies.push(message);
       }
       history.push({ role: 'assistant', content: decision.content, toolCalls }, ...replies);
+      if (step === this.policy.maxStepsPerTurn) summaryReason = '本回合已达到配置的步数上限';
     }
-    throw new Error('本回合已达到模型调用上限');
   }
 
   private reserveRetry(key: string) {
@@ -345,7 +376,7 @@ export class Runtime {
     return true;
   }
 
-  private async execute(turn: number, call: ToolCall, signal: AbortSignal): Promise<{ result: ToolResult; attemptId: string }> {
+  private async execute(turn: number, call: ToolCall, signal: AbortSignal, previousRead?: ReadStreak) {
     const { model, tools, onEvent } = this.options;
     const schema = tools.getSchema(call.name);
     const key = fingerprint(call);
@@ -353,9 +384,15 @@ export class Runtime {
     let repairCount = 0;
     while (true) {
       signal.throwIfAborted();
-      const { result, attemptId, executed } = await this.attempt(turn, { ...call, arguments: raw }, schema, repairCount, signal);
+      const input = { ...call, arguments: raw };
+      const readKey = repairCount ? fingerprint(input) : key;
+      const read = schema?.kind === 'readonly'
+        ? { key: readKey, count: previousRead?.key === readKey ? previousRead.count + 1 : 1 }
+        : undefined;
+      const { result, attemptId, executed } = await this.attempt(turn, input, schema, repairCount, signal, read?.count === 3);
       signal.throwIfAborted();
-      if (result.ok || !schema) return { result, attemptId };
+      if (result.ok) return { result, attemptId, read };
+      if (!schema) return { result, attemptId };
       const action = recovery(result.error, schema.kind, executed);
       if (action === 'stop' || (action === 'repair' && !model.repair)) return { result, attemptId };
 
@@ -401,7 +438,7 @@ export class Runtime {
   }
 
   private async attempt(
-    turn: number, call: ToolCall, schema: ToolSchema | undefined, repairCount: number, signal: AbortSignal,
+    turn: number, call: ToolCall, schema: ToolSchema | undefined, repairCount: number, signal: AbortSignal, remind: boolean,
   ) {
     const { tools, workspace, onEvent } = this.options;
     const attemptId = randomUUID();
@@ -434,6 +471,7 @@ export class Runtime {
     if (!signal.aborted && output.length > budget) {
       const { content, spillPath } = await spillOutput({
         workspace, sessionId: this.state.sessionId, attemptId, output, budget,
+        range: call.name === 'read_docs' ? await readSpillRange(workspace, call.arguments, result) : undefined,
       });
       if (result.ok) {
         result = { ...result, content, spillPath };
@@ -444,9 +482,12 @@ export class Runtime {
           summary: result.summary.length > budget ? content : result.summary,
         };
       }
-      onEvent({ type: 'spill', attemptId, toolName: call.name, spillPath, originalChars: output.length, budget });
+      if (spillPath) onEvent({ type: 'spill', attemptId, toolName: call.name, spillPath, originalChars: output.length, budget });
     }
     if (signal.aborted) result = failure('interrupted', '工具执行已中断');
+    if (result.ok && remind) {
+      result = { ...result, content: result.content + '\n连续 3 次相同调用，请换参数或直接作答。' };
+    }
     const summary: ToolCallSummary = {
       toolName: call.name, status: signal.aborted ? 'interrupted' : result.ok ? 'success' : 'failed',
       abstractResult: result.summary, timestamp: Date.now(),
