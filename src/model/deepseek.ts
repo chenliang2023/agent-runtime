@@ -25,13 +25,13 @@ export function deepSeek(model: string): ModelClient {
     maxRetries: 0, // The Runtime owns the single retry for each decision.
   });
   return {
-    async decide({ messages, tools, onDelta }) {
+    async decide({ messages, tools, onDelta, signal }) {
       const stream = client.chat.completions.stream({
         model, messages: messages.map(toMessage),
         tools: tools.length ? tools.map(({ name, description, parameters }) => ({
           type: 'function', function: { name, description, parameters },
         })) : undefined,
-      });
+      }, { signal });
       stream.on('content.delta', ({ delta }) => onDelta(delta));
       const { choices } = await stream.finalChatCompletion();
       const choice = choices[0];

@@ -21,10 +21,23 @@ export type ToolResult =
 
 export interface ToolCallSummary {
   toolName: string;
-  status: 'success' | 'failed';
+  status: 'success' | 'failed' | 'interrupted';
   abstractResult: string;
   timestamp: number;
 }
+
+export interface ApprovalRequest {
+  attemptId: string;
+  turn: number;
+  toolName: string;
+  risk: ToolSchema['risk'];
+  args: string;
+}
+
+export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
+export type ApprovalEvent =
+  | ({ type: 'approval.requested' } & ApprovalRequest)
+  | ({ type: 'approval.decided'; decision: ApprovalDecision } & ApprovalRequest);
 
 export const defaultPolicy = {
   maxRetriesPerFingerprint: 3,
@@ -37,6 +50,9 @@ export const defaultPolicy = {
   defaultOutputBudget: 4_000,
   maxInjectedExperiences: 5,
   approvalLevel: 'ask' as 'read-only' | 'ask' | 'auto-edit' | 'full-auto',
+  toolTimeoutMs: 30_000,
+  traceMaxBytes: 1_048_576,
+  traceMaxFiles: 5,
 };
 
 export type RuntimePolicy = typeof defaultPolicy;

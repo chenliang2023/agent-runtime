@@ -20,6 +20,7 @@ export interface ModelClient {
   decide(request: {
     messages: Message[];
     tools: ToolSchema[];
+    signal?: AbortSignal;
     onDelta: (delta: string) => void;
   }): Promise<Decision>;
 }

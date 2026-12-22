@@ -42,7 +42,10 @@ export async function readDocs(workspace: string, query: DocQuery): Promise<Tool
   const lines = (await readFile(path, 'utf8')).split(/\r?\n/);
   const { startLine = 1, endLine = lines.length } = query;
   if (startLine > endLine || endLine > lines.length) {
-    return failure('invalid_range', '有效行号为 1–' + lines.length);
+    const validRange = '1–' + lines.length;
+    return failure('invalid_range', '有效行号为 ' + validRange, {
+      validRange, hint: '请设置 1 ≤ startLine ≤ endLine ≤ ' + lines.length,
+    });
   }
   return { ok: true, summary: relative(root, path), content: lines.slice(startLine - 1, endLine).join('\n') };
 }
