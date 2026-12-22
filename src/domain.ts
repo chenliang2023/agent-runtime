@@ -16,8 +16,8 @@ export interface ToolError {
 }
 
 export type ToolResult =
-  | { ok: true; summary: string; content: string }
-  | { ok: false; summary: string; error: ToolError };
+  | { ok: true; summary: string; content: string; spillPath?: string }
+  | { ok: false; summary: string; error: ToolError; spillPath?: string };
 
 export interface ToolCallSummary {
   toolName: string;

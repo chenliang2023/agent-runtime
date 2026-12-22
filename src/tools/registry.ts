@@ -25,6 +25,10 @@ export class ToolRegistry {
     return Array.from(this.entries.values(), entry => entry.schema);
   }
 
+  getSchema(name: string) {
+    return this.entries.get(name)?.schema;
+  }
+
   executeCall(name: string, raw: string): Promise<ToolResult> | ToolResult {
     try {
       return this.execute(name, JSON.parse(raw));

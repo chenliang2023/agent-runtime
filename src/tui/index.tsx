@@ -23,6 +23,12 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
   function onEvent(event: RuntimeEvent) {
     switch (event.type) {
       case 'model.delta': setDraft(previous => previous + event.delta); break;
+      case 'spill':
+      case 'prune':
+      case 'compaction':
+      case 'anchor':
+        append(formatEvent(event));
+        break;
       case 'attempt.start':
         setTool(event.toolName);
         setActivity(formatEvent(event));
@@ -65,7 +71,7 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
       <Text color="cyan">› </Text>
       <TextInput value={input} onChange={setInput} onSubmit={submit} placeholder="输入问题，/exit 退出" />
     </Box>}
-    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool)}</Text>
+    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool, runtime.watermark())}</Text>
   </Box>;
 }
 

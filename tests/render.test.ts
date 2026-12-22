@@ -51,6 +51,31 @@ test('Attempt lines and status show tool, failure, timing and context', () => {
   expect(formatStatus('deepseek-chat', 7, 'todo')).toMatch(/deepseek-chat.*7.*todo/);
 });
 
+test('status shows the live Watermark alongside the message count and active tool', () => {
+  expect(formatStatus('deepseek-chat', 7, 'todo', 0.55)).toMatch(/deepseek-chat.*7 条消息.*55%.*todo/);
+});
+
+test('Spill reports where to read the full tool output', () => {
+  expect(formatEvent({
+    type: 'spill', attemptId: 'a', toolName: 'read_docs', spillPath: '.agent/spill/s/a.txt',
+    originalChars: 4200, budget: 4000,
+  })).toContain('.agent/spill/s/a.txt');
+});
+
+test('Pruning reports how many tool results were folded', () => {
+  expect(formatEvent({ type: 'prune', attemptIds: ['a', 'b'] })).toContain('2');
+});
+
+test('Compaction reports the new summary without printing its contents', () => {
+  const line = formatEvent({ type: 'compaction', seq: 5, baseSummary: '目标：完成任务', replayFromSeq: 2 });
+  expect(line).toContain('压缩');
+  expect(line).not.toContain('完成任务');
+});
+
+test('Anchor events name the refreshed source', () => {
+  expect(formatEvent({ type: 'anchor', key: 'plan.md', value: '执行计划' })).toContain('plan.md');
+});
+
 test('ordinary comparisons in prose stay readable in a terminal', () => {
   expect(plain(renderMarkdown('2 < 3 & 1 > 0'))).toBe('2 < 3 & 1 > 0');
 });

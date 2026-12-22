@@ -7,6 +7,7 @@ export interface Attempt extends ToolCallSummary {
   attemptId: string;
   turn: number;
   durationMs: number;
+  spillPath?: string;
   error?: ToolError;
 }
 
