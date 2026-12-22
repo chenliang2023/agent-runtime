@@ -236,14 +236,15 @@ test('non-interactive ask denies writes and records approval in the append-only 
   const log = await readFile(path, 'utf8');
   expect(log.startsWith(first)).toBe(true);
   const rows = log.trim().split('\n').map(line => JSON.parse(line));
-  expect(rows.map(row => row.seq)).toEqual([1, 2, 3, 4]);
-  expect(rows).toMatchObject([
+  expect(rows.map(row => row.seq)).toEqual(rows.map((_, index) => index + 1));
+  const approvalRows = rows.filter(row => row.type.startsWith('approval.'));
+  expect(approvalRows).toMatchObject([
     { type: 'approval.requested', turn: 1, level: 'ask', risk: 'write', toolName: 'todo', timestamp: expect.any(Number) },
     { type: 'approval.decided', decision: 'deny' },
     { type: 'approval.requested', turn: 2, level: 'read-only' },
     { type: 'approval.decided', decision: 'deny' },
   ]);
-  expect(rows).toMatchObject(events.filter(event => event.type.startsWith('approval.')));
+  expect(approvalRows).toMatchObject(events.filter(event => event.type.startsWith('approval.')));
   expect(events.some(event => event.type === 'repair.start')).toBe(false);
   expect(runtime.state.checkpoints).toEqual([]);
   expect(runtime.state.retry).toEqual({ turn: 2, perFingerprint: {}, sessionTotal: 0 });
@@ -287,12 +288,9 @@ test.each([
   expect(events.filter(event => event.type === 'approval.requested').map(event => event.toolName)).toEqual(loggedTools);
   expect(events.filter(event => event.type === 'approval.decided').map(event => event.toolName)).toEqual(loggedTools);
   const logPath = join(workspace, '.agent/sessions', runtime.state.sessionId + '.jsonl');
-  if (loggedTools.length === 0) {
-    await expect(readFile(logPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-  } else {
-    const rows = (await readFile(logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    expect(rows.filter(row => row.type === 'approval.decided').map(row => row.toolName)).toEqual(loggedTools);
-  }
+  const rows = (await readFile(logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  expect(rows.filter(row => row.type === 'approval.requested').map(row => row.toolName)).toEqual(loggedTools);
+  expect(rows.filter(row => row.type === 'approval.decided').map(row => row.toolName)).toEqual(loggedTools);
 });
 
 test('a Session grant is scoped by tool, skips repeat prompts, and read-only overrides it', async () => {

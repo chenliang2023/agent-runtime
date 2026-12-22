@@ -45,6 +45,10 @@ export class ToolRegistry {
     return Array.from(this.entries.values(), entry => entry.schema);
   }
 
+  getSchema(name: string) {
+    return this.entries.get(name)?.schema;
+  }
+
   private prepare(name: string, args: unknown): PreparedCall {
     const entry = this.entries.get(name);
     return entry ? entry.prepare(args) : failure('unknown_tool', '未知工具 ' + name);

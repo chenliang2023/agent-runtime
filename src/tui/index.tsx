@@ -75,6 +75,12 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
           ? formatEvent({ type: 'attempt.start', turn: event.turn, attemptId: event.attemptId, toolName: event.toolName })
           : formatEvent({ type: 'turn.start', turn: event.turn }));
         break;
+      case 'spill':
+      case 'prune':
+      case 'compaction':
+      case 'anchor':
+        append(formatEvent(event));
+        break;
       case 'attempt.start':
         setTool(event.toolName);
         setActivity(formatEvent(event));
@@ -135,7 +141,7 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
       <Text color="cyan">› </Text>
       <TextInput value={input} onChange={setInput} onSubmit={submit} placeholder="输入问题，/exit 退出" />
     </Box>}
-    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool, runtime.getApprovalLevel())}</Text>
+    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool, runtime.watermark(), runtime.getApprovalLevel())}</Text>
   </Box>;
 }
 

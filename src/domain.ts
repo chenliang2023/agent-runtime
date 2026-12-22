@@ -16,8 +16,8 @@ export interface ToolError {
 }
 
 export type ToolResult =
-  | { ok: true; summary: string; content: string }
-  | { ok: false; summary: string; error: ToolError };
+  | { ok: true; summary: string; content: string; spillPath?: string }
+  | { ok: false; summary: string; error: ToolError; spillPath?: string };
 
 export const approvalLevels = ['read-only', 'ask', 'auto-edit', 'full-auto'] as const;
 export type ApprovalLevel = typeof approvalLevels[number];

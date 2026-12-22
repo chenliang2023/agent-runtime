@@ -5,10 +5,13 @@ import type {
   ToolCallSummary, ToolError, ToolResult, ToolSchema,
 } from '../domain.js';
 import type { Message, ModelClient, ToolCall } from '../model/index.js';
+import { readAnchors } from '../store/anchors.js';
+import { SessionLog, type CompactionEvent } from '../store/session-log.js';
+import { spillOutput } from '../store/spill.js';
 import { appendTrace, type Attempt } from '../store/trace.js';
-import { SessionLog } from '../store/session-log.js';
 import { failure, type ToolRegistry } from '../tools/registry.js';
 import { approvalOutcome, dangerousCommand } from './approval.js';
+import { compact, estimateTokens, prunePlaceholder } from './context.js';
 
 export type RuntimeEvent =
   | { type: 'turn.start'; turn: number }
@@ -20,11 +23,18 @@ export type RuntimeEvent =
   | ({ type: 'repair.start' } & AttemptRef)
   | ({ type: 'repair.end'; ok: boolean } & AttemptRef)
   | ({ type: 'attempt.start'; requestId?: string } & AttemptRef)
+  | { type: 'spill'; attemptId: string; toolName: string; spillPath: string; originalChars: number; budget: number }
+  | { type: 'prune'; attemptIds: string[] }
+  | CompactionEvent
+  | { type: 'anchor'; key: string; value: string }
   | ({ type: 'attempt.end' } & Attempt)
   | { type: 'turn.end'; turn: number; error?: string };
 
 interface SessionState {
   sessionId: string;
+  globalSummary: string;
+  anchors: Record<string, string>;
+  lastCompactionSeq: number;
   recentMessages: Message[];
   toolHistory: ToolCallSummary[];
   checkpoints: Checkpoint[];
@@ -73,12 +83,15 @@ function fingerprint(call: ToolCall) {
 
 export class Runtime {
   readonly state: SessionState = {
-    sessionId: randomUUID(), recentMessages: [], toolHistory: [], checkpoints: [],
+    sessionId: randomUUID(), globalSummary: '', anchors: {}, lastCompactionSeq: 0,
+    recentMessages: [], toolHistory: [], checkpoints: [],
     retry: { turn: 0, perFingerprint: {}, sessionTotal: 0 },
   };
   private readonly policy: RuntimePolicy;
   private readonly log: SessionLog;
   private readonly grants = new Set<string>();
+  private readonly turns: { user: Message; seq: number; summaries: ToolCallSummary[] }[] = [];
+  private readonly pruneCandidates = new WeakMap<Message, { attemptId: string; placeholder: string }>();
 
   constructor(private readonly options: RuntimeOptions) {
     this.policy = { ...defaultPolicy, ...options.policy };
@@ -93,6 +106,62 @@ export class Runtime {
     this.policy.approvalLevel = level;
   }
 
+  private messages(): Message[] {
+    const { globalSummary, anchors, recentMessages } = this.state;
+    const messages: Message[] = [system];
+    if (globalSummary) messages.push({ role: 'system', content: '背景摘要：\n' + globalSummary });
+    const entries = Object.entries(anchors).map(([key, value]) => key + '：\n' + value);
+    if (entries.length) messages.push({ role: 'system', content: '状态锚点：\n' + entries.join('\n') });
+    return messages.concat(recentMessages);
+  }
+
+  private async refreshAnchors() {
+    this.state.anchors = await readAnchors(this.options.workspace);
+    for (const [key, value] of Object.entries(this.state.anchors)) {
+      this.options.onEvent({ type: 'anchor', key, value });
+    }
+  }
+
+  watermark() {
+    const { windowTokens, outputReserveTokens } = this.policy;
+    const usedTokens = this.messages().reduce((sum, message) => sum + estimateTokens(message), 0);
+    return usedTokens / Math.max(1, windowTokens - outputReserveTokens);
+  }
+
+  private prune(boundary: number) {
+    const history = this.state.recentMessages;
+    const attemptIds: string[] = [];
+    for (let i = 0; i < boundary; i++) {
+      const candidate = this.pruneCandidates.get(history[i]);
+      if (!candidate) continue;
+      history[i] = { ...history[i], content: candidate.placeholder };
+      attemptIds.push(candidate.attemptId);
+    }
+    if (attemptIds.length) this.options.onEvent({ type: 'prune', attemptIds });
+  }
+
+  private async compress() {
+    const count = this.turns.length - Math.max(1, this.policy.keepTurns);
+    if (count <= 0) return;
+    const level = this.watermark();
+    const firstKept = this.turns[count];
+    const history = this.state.recentMessages;
+    const boundary = history.indexOf(firstKept.user);
+    if (level >= this.policy.compactionWatermark) {
+      const summaries = this.turns.slice(0, count).flatMap(turn => turn.summaries);
+      const baseSummary = await compact(this.options.model, this.state.globalSummary, history.slice(0, boundary), summaries);
+      const event = await this.log.append({ type: 'compaction', baseSummary, replayFromSeq: firstKept.seq });
+      this.state.globalSummary = baseSummary;
+      this.state.lastCompactionSeq = event.seq;
+      this.turns.splice(0, count);
+      history.splice(0, boundary);
+      this.options.onEvent(event);
+      await this.refreshAnchors();
+    } else if (level >= this.policy.pruneWatermark) {
+      this.prune(boundary);
+    }
+  }
+
   private async evaluateApproval(
     request: ApprovalRequest,
     argsValid: boolean,
@@ -103,11 +172,11 @@ export class Runtime {
     // Defer interactive prompts until arguments validate; definitive denials still short-circuit repair.
     if (!argsValid && outcome === 'ask' && requestApproval) return 'defer';
     const requested = { type: 'approval.requested' as const, ...request };
-    this.log.append(requested);
+    await this.log.append(requested);
     onEvent(requested);
     const decision: ApprovalDecision = outcome === 'ask' ? await requestApproval?.(request) ?? 'deny' : 'deny';
     const decided = { type: 'approval.decided' as const, ...request, decision };
-    this.log.append(decided);
+    await this.log.append(decided);
     if (decision === 'allow_session' && !request.dangerous) this.grants.add(request.toolName);
     onEvent(decided);
     return decision === 'deny' ? 'deny' : 'allow';
@@ -117,15 +186,21 @@ export class Runtime {
     const turn = ++this.state.retry.turn;
     this.state.retry.perFingerprint = {};
     const { onEvent } = this.options;
-    const savedLength = this.state.recentMessages.length;
+    const user: Message = { role: 'user', content: prompt };
+    const history = this.state.recentMessages;
+    history.push(user);
     try {
-      onEvent({ type: 'turn.start', turn });
-      this.state.recentMessages.push({ role: 'user', content: prompt });
+      const event = { type: 'turn.start', turn } as const;
+      onEvent(event);
+      const { seq } = await this.log.append(event);
+      this.turns.push({ user, seq, summaries: [] });
       const answer = await this.run(turn);
       onEvent({ type: 'turn.end', turn });
       return { answer };
     } catch (cause) {
-      this.state.recentMessages.length = savedLength;
+      const index = history.indexOf(user);
+      if (index >= 0) history.splice(index);
+      if (this.turns.at(-1)?.user === user) this.turns.pop();
       const error = cause instanceof Error ? cause.message : String(cause);
       onEvent({ type: 'turn.end', turn, error });
       return { error };
@@ -136,8 +211,9 @@ export class Runtime {
     const { model, tools, onEvent } = this.options;
     const history = this.state.recentMessages;
     for (let step = 0; step < 12; step++) {
+      await this.compress();
       const decide = () => model.decide({
-        messages: [system, ...history],
+        messages: this.messages(),
         tools: tools.definitions(),
         onDelta: delta => onEvent({ type: 'model.delta', delta }),
       });
@@ -160,8 +236,11 @@ export class Runtime {
       const toolCalls = decision.toolCalls.map(call => ({ ...call }));
       const replies: Message[] = [];
       for (const call of toolCalls) {
-        const result = await this.execute(turn, call);
-        replies.push({ role: 'tool', toolCallId: call.id, content: JSON.stringify(result) });
+        const { result, attemptId } = await this.execute(turn, call);
+        const message: Message = { role: 'tool', toolCallId: call.id, content: JSON.stringify(result) };
+        const placeholder = prunePlaceholder(tools.getSchema(call.name), result);
+        if (placeholder) this.pruneCandidates.set(message, { attemptId, placeholder });
+        replies.push(message);
       }
       history.push({ role: 'assistant', content: decision.content, toolCalls }, ...replies);
     }
@@ -179,16 +258,16 @@ export class Runtime {
     return true;
   }
 
-  private async execute(turn: number, call: ToolCall): Promise<ToolResult> {
+  private async execute(turn: number, call: ToolCall): Promise<{ result: ToolResult; attemptId: string }> {
     const { model, tools, onEvent } = this.options;
-    const schema = tools.definitions().find(tool => tool.name === call.name);
+    const schema = tools.getSchema(call.name);
     const key = fingerprint(call);
     let raw = call.arguments;
     while (true) {
       const { result, attemptId, executed } = await this.attempt(turn, { ...call, arguments: raw }, schema);
-      if (result.ok || !schema) return result;
+      if (result.ok || !schema) return { result, attemptId };
       const action = recovery(result.error, schema.kind, executed);
-      if (action === 'stop' || (action === 'repair' && !model.repair)) return result;
+      if (action === 'stop' || (action === 'repair' && !model.repair)) return { result, attemptId };
 
       // Keep the tool-call envelope required by the model, excluding repair inputs and outputs.
       if (action === 'repair') call.arguments = '{}';
@@ -196,11 +275,13 @@ export class Runtime {
       const event = { turn, attemptId, toolName: name };
       if (!this.reserveRetry(key)) {
         const circuit = failure('circuit_open', '重试额度已用尽');
-        this.state.toolHistory.push({
+        const summary: ToolCallSummary = {
           toolName: name, status: 'circuit_open', abstractResult: circuit.summary, timestamp: Date.now(),
-        });
+        };
+        this.state.toolHistory.push(summary);
+        this.turns.at(-1)?.summaries.push(summary);
         onEvent({ type: 'circuit.open', ...event });
-        return circuit;
+        return { result: circuit, attemptId };
       }
       if (action === 'retry' || !model.repair) continue;
       const { code, message, hint, validRange } = result.error;
@@ -211,7 +292,7 @@ export class Runtime {
         });
       } catch {
         onEvent({ type: 'repair.end', ...event, ok: false });
-        return failure('repair_failed', '参数修复请求失败');
+        return { result: failure('repair_failed', '参数修复请求失败'), attemptId };
       }
       onEvent({ type: 'repair.end', ...event, ok: true });
     }
@@ -242,14 +323,33 @@ export class Runtime {
       }
       result = await prepared.execute({ requestId });
     }
+    const budget = schema?.outputBudget ?? this.policy.defaultOutputBudget;
+    const output = result.ok ? result.content : result.error.message;
+    if (output.length > budget) {
+      const { content, spillPath } = await spillOutput({
+        workspace, sessionId: this.state.sessionId, attemptId, output, budget,
+      });
+      if (result.ok) {
+        result = { ...result, content, spillPath };
+      } else {
+        result = {
+          ...result, spillPath,
+          error: { ...result.error, message: content },
+          summary: result.summary.length > budget ? content : result.summary,
+        };
+      }
+      onEvent({ type: 'spill', attemptId, toolName: call.name, spillPath, originalChars: output.length, budget });
+    }
     const summary: ToolCallSummary = {
       toolName: call.name, status: result.ok ? 'success' : 'failed',
       abstractResult: result.summary, timestamp: Date.now(),
     };
     this.state.toolHistory.push(summary);
+    this.turns.at(-1)?.summaries.push(summary);
     const attempt: Attempt = {
       ...summary, attemptId, requestId, turn, sessionId: this.state.sessionId,
       durationMs: Math.round(performance.now() - start),
+      spillPath: result.spillPath,
       error: result.ok ? undefined : result.error,
     };
     await appendTrace(workspace, attempt);

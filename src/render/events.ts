@@ -16,6 +16,10 @@ export function formatEvent(event: RuntimeEvent): string {
     case 'repair.end': return event.toolName + (event.ok ? ' 参数修复完成' : ' 参数修复失败');
     case 'circuit.open': return event.toolName + ' 重试额度已用尽，已熔断';
     case 'attempt.start': return '正在执行 ' + event.toolName;
+    case 'spill': return event.toolName + ' · 输出外溢至 ' + event.spillPath;
+    case 'prune': return '微压缩 · 已折叠 ' + event.attemptIds.length + ' 条工具结果';
+    case 'compaction': return '已压缩较早回合，背景摘要已更新';
+    case 'anchor': return '已重注状态锚点 · ' + event.key;
     case 'attempt.end': {
       const result = event.error ? '失败：' + event.error.message : event.abstractResult;
       return event.toolName + ' · ' + event.durationMs + ' ms · ' + result;
@@ -27,8 +31,16 @@ export function formatEvent(event: RuntimeEvent): string {
   }
 }
 
-export function formatStatus(model: string, messages: number, activeTool?: string, approvalLevel?: ApprovalLevel) {
-  const status = model + '  ·  上下文 ' + messages + ' 条消息';
-  const tool = activeTool ? '  ·  ' + activeTool : '';
-  return status + tool + (approvalLevel ? '  ·  审批 ' + approvalLevel : '');
+export function formatStatus(
+  model: string,
+  messages: number,
+  activeTool?: string,
+  watermark?: number,
+  approvalLevel?: ApprovalLevel,
+) {
+  let status = model + '  ·  上下文 ' + messages + ' 条消息';
+  if (watermark !== undefined) status += '  ·  水位 ' + Math.round(watermark * 100) + '%';
+  if (activeTool) status += '  ·  ' + activeTool;
+  if (approvalLevel) status += '  ·  审批 ' + approvalLevel;
+  return status;
 }
