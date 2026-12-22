@@ -1,16 +1,25 @@
+import { randomUUID } from 'node:crypto';
 import { Ajv } from 'ajv';
+import { abortable } from '../abort.js';
 import type { ToolError, ToolResult, ToolSchema } from '../domain.js';
 
-export function failure(code: string, message: string, details: Pick<ToolError, 'hint' | 'validRange'> = {}) {
+export function failure(code: string, message: string, details: Partial<Omit<ToolError, 'code' | 'message'>> = {}) {
   return { ok: false as const, summary: message, error: { code, message, retryable: false, ...details } };
 }
 
-export interface ToolExecutionContext { requestId: string }
+export interface ToolExecutionContext {
+  requestId: string;
+  signal?: AbortSignal;
+}
+
+interface ExecutionOptions extends Partial<ToolExecutionContext> {
+  timeoutMs?: number;
+}
 
 type Handler<T> = (args: T, context?: ToolExecutionContext) => ToolResult | Promise<ToolResult>;
 
 type PreparedCall =
-  | { ok: true; args: unknown; execute: (context?: ToolExecutionContext) => Promise<ToolResult> }
+  | { ok: true; args: unknown; execute: (options?: ExecutionOptions) => Promise<ToolResult> }
   | Extract<ToolResult, { ok: false }>;
 
 export class ToolRegistry {
@@ -29,16 +38,32 @@ export class ToolRegistry {
         }
         return {
           ok: true, args,
-          async execute(context) {
-            try {
-              return await handler(args, context);
-            } catch (error) {
-              return failure('tool_error', error instanceof Error ? error.message : String(error));
-            }
-          },
+          execute: options => this.run(schema, context => handler(args, context), options),
         };
       },
     });
+  }
+
+  private async run(
+    schema: ToolSchema,
+    invoke: (context: ToolExecutionContext) => ToolResult | Promise<ToolResult>,
+    options: ExecutionOptions = {},
+  ): Promise<ToolResult> {
+    const { requestId = randomUUID(), timeoutMs } = options;
+    const timeout = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => timeout.abort(), timeoutMs);
+    try {
+      return await abortable(signal, () => invoke({ requestId, signal }));
+    } catch (error) {
+      if (timeout.signal.aborted) {
+        return failure('timeout', '工具执行超时（' + timeoutMs + ' ms）', { retryable: schema.kind === 'readonly' });
+      }
+      if (signal.aborted) return failure('interrupted', '工具执行已中断');
+      return failure('tool_error', error instanceof Error ? error.message : String(error));
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   definitions() {
@@ -64,13 +89,13 @@ export class ToolRegistry {
     return this.prepare(name, args);
   }
 
-  executeCall(name: string, raw: string, context?: ToolExecutionContext): Promise<ToolResult> | ToolResult {
+  executeCall(name: string, raw: string, options?: ExecutionOptions): Promise<ToolResult> | ToolResult {
     const call = this.prepareCall(name, raw);
-    return call.ok ? call.execute(context) : call;
+    return call.ok ? call.execute(options) : call;
   }
 
-  async execute(name: string, args: unknown, context?: ToolExecutionContext): Promise<ToolResult> {
+  async execute(name: string, args: unknown, options?: ExecutionOptions): Promise<ToolResult> {
     const call = this.prepare(name, args);
-    return call.ok ? call.execute(context) : call;
+    return call.ok ? call.execute(options) : call;
   }
 }

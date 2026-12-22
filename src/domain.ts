@@ -81,6 +81,9 @@ export const defaultPolicy = {
   defaultOutputBudget: 4_000,
   maxInjectedExperiences: 5,
   approvalLevel: 'ask' as ApprovalLevel,
+  toolTimeoutMs: 30_000,
+  traceMaxBytes: 1_048_576,
+  traceMaxFiles: 5,
 };
 
 export type RuntimePolicy = typeof defaultPolicy;

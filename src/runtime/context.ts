@@ -47,8 +47,11 @@ function normalizeSummary(content: string) {
   return fields.map(key => key + '：' + (sections.get(key) ?? '无')).join('\n');
 }
 
-export async function compact(model: ModelClient, globalSummary: string, messages: Message[], toolHistory: ToolCallSummary[]) {
+export async function compact(
+  model: ModelClient, globalSummary: string, messages: Message[], toolHistory: ToolCallSummary[], signal?: AbortSignal,
+) {
   const decision = await model.decide({
+    signal,
     messages: [
       { role: 'system', content: '将已有背景摘要、较早回合和工具摘要压缩为新的背景摘要。仅按以下六项逐行输出，缺项写无：\n'
         + fields.map(field => field + '：').join('\n') },

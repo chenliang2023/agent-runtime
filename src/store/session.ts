@@ -14,7 +14,7 @@ interface SessionInfo {
   model: string;
 }
 
-interface SessionState extends SessionInfo {
+export interface SessionState extends SessionInfo {
   globalSummary: string;
   lastCompactionSeq: number;
   anchors: Record<string, string>;
@@ -48,7 +48,7 @@ type SessionEvent =
   | ({ type: 'attempt.start'; args: string; toolCallId?: string } & AttemptRef)
   | { type: 'attempt.end'; attemptId: string; turn?: number; toolName?: string; toolCallId?: string;
       status: ToolCallSummary['status']; summary?: string; durationMs: number;
-      timestamp?: number; result?: ToolResult; spillPath?: string; error?: ToolError }
+      timestamp?: number; repairCount?: number; result?: ToolResult; spillPath?: string; error?: ToolError }
   | ({ type: 'repair.start' } & AttemptRef)
   | ({ type: 'repair.end'; ok: boolean; result?: ToolResult } & AttemptRef)
   | ({ type: 'circuit.open'; result: ToolResult; timestamp: number; scrubArgs: boolean } & AttemptRef)
@@ -60,8 +60,12 @@ type SessionEvent =
   | { type: 'turn.end'; turn: number; error?: string }
   | { type: 'session.end' };
 
+export function validateSessionId(sessionId: string) {
+  if (!/^[\w-]+(?:\.[\w-]+)*$/.test(sessionId)) throw new Error('无效的会话 ID');
+}
+
 function sessionPath(workspace: string, id: string) {
-  if (!/^[\w-][\w.-]*$/.test(id)) throw new Error('无效的会话 ID');
+  validateSessionId(id);
   return join(workspace, '.agent', 'sessions', id + '.jsonl');
 }
 
@@ -69,8 +73,8 @@ class SessionLog {
   constructor(private readonly path: string, private seq = 0, private separator = '') {}
 
   append<T extends SessionEvent>(event: T) {
-    const approval = event.type === 'approval.requested' || event.type === 'approval.decided';
-    const entry = { ...event, seq: this.seq + 1, ...(approval ? { timestamp: Date.now() } : {}) };
+    const timed = event.type === 'attempt.start' || event.type === 'approval.requested' || event.type === 'approval.decided';
+    const entry = { ...event, seq: this.seq + 1, ...(timed ? { timestamp: Date.now() } : {}) };
     const line = JSON.stringify(entry) + '\n';
     appendFileSync(this.path, this.separator + line, { flag: event.type === 'session.start' ? 'wx' : 'a' });
     this.seq++;
@@ -104,7 +108,33 @@ export function startSession(options: {
   return session(info, log);
 }
 
-type LoggedEvent = SessionEvent & { seq: number };
+type LoggedEvent = SessionEvent & { seq: number; timestamp?: number };
+
+function validEvent(event: LoggedEvent) {
+  switch (event.type) {
+    case 'turn.start':
+    case 'turn.end':
+      return Number.isSafeInteger(event.turn);
+    case 'message.user':
+      return typeof event.content === 'string';
+    case 'message.assistant':
+      return typeof event.content === 'string' && (event.toolCalls == null ||
+        (Array.isArray(event.toolCalls) && event.toolCalls.every(call =>
+          typeof call?.id === 'string' && typeof call.name === 'string' && typeof call.arguments === 'string')));
+    case 'attempt.start':
+    case 'approval.requested':
+    case 'approval.decided':
+      return typeof event.attemptId === 'string' && typeof event.toolName === 'string';
+    case 'attempt.end':
+      return typeof event.attemptId === 'string' && ['success', 'failed', 'interrupted', 'circuit_open'].includes(event.status);
+    case 'compaction':
+      return typeof event.baseSummary === 'string' && Number.isSafeInteger(event.replayFromSeq);
+    case 'anchor':
+      return typeof event.key === 'string' && typeof event.value === 'string';
+    default:
+      return true;
+  }
+}
 
 function readLog(workspace: string, id: string) {
   const path = sessionPath(workspace, id);
@@ -125,14 +155,14 @@ function readLog(workspace: string, id: string) {
       continue;
     }
     if (!event || typeof event.type !== 'string') continue;
-    events.push(event);
     if (event.type === 'session.start' && event.sessionId === id && typeof event.model === 'string'
       && typeof event.projectId === 'string' && Number.isFinite(event.createdAt)) {
       start ??= event;
     }
-    if (typeof event.seq === 'number' && Number.isSafeInteger(event.seq) && event.seq > 0) {
-      seq = Math.max(seq, event.seq);
-    }
+    if (!Number.isSafeInteger(event.seq) || event.seq <= seq) continue;
+    seq = event.seq;
+    if (!validEvent(event)) continue;
+    events.push(event);
     if ('turn' in event && typeof event.turn === 'number' && Number.isSafeInteger(event.turn)) {
       turn = Math.max(turn, event.turn);
     }
@@ -150,6 +180,7 @@ export function replaySession(workspace: string, id: string) {
     state.globalSummary = compaction.baseSummary;
     state.lastCompactionSeq = compaction.seq;
   }
+  const decisions = new Set(events.filter(event => event.type === 'approval.decided').map(event => event.attemptId));
   const messages = state.recentMessages;
   const attempts = new Map<string, { summary: ToolCallSummary; toolCallId?: string; reply?: Message }>();
   const replies = new Map<string, Message>();
@@ -201,25 +232,29 @@ export function replaySession(workspace: string, id: string) {
         replies.clear();
         for (const call of calls) unanswered.add(call.id);
         break;
+      case 'approval.requested':
       case 'attempt.start': {
+        if (event.type === 'approval.requested' && (decisions.has(event.attemptId) || attempts.has(event.attemptId))) break;
         const summary: ToolCallSummary = {
-          toolName: event.toolName, status: 'interrupted', abstractResult: '尝试中断', timestamp: start.createdAt,
+          toolName: event.toolName, status: 'interrupted', timestamp: event.timestamp ?? start.createdAt,
+          abstractResult: event.type === 'approval.requested' ? '审批已中断' : '尝试中断',
         };
         addSummary(summary);
-        attempts.set(event.attemptId, { summary, toolCallId: event.toolCallId });
+        attempts.set(event.attemptId, { summary, toolCallId: event.type === 'attempt.start' ? event.toolCallId : undefined });
         break;
       }
       case 'attempt.end': {
         const meta = attempts.get(event.attemptId);
         const toolName = event.toolName ?? meta?.summary.toolName ?? 'unknown';
-        const toolCallId = event.toolCallId ?? meta?.toolCallId;
+        // Older summary-only records identify calls by their order in the assistant batch.
+        const toolCallId = event.toolCallId ?? meta?.toolCallId ?? unanswered.values().next().value;
         const abstractResult = event.summary ?? '';
         const summary = { toolName, status: event.status, abstractResult, timestamp: event.timestamp ?? start.createdAt };
         if (meta) Object.assign(meta.summary, summary);
         else addSummary(summary);
         const attempt = meta ?? { summary, toolCallId };
         attempts.set(event.attemptId, attempt);
-        if (toolCallId !== undefined) {
+        if (toolCallId !== undefined && (unanswered.has(toolCallId) || replies.has(toolCallId))) {
           const result = event.result ?? {
             ok: event.status === 'success', summary: abstractResult,
             ...(event.spillPath ? { spillPath: event.spillPath } : {}),

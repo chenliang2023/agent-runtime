@@ -1,14 +1,16 @@
 import { stripVTControlCharacters } from 'node:util';
+import type { Watermark } from '../config.js';
 import type { ApprovalLevel } from '../domain.js';
 import type { Message } from '../model/index.js';
 import type { RuntimeEvent } from '../runtime/index.js';
+import type { TraceRecord } from '../store/trace.js';
 import { renderMarkdown } from './markdown.js';
 
 export const approvalLabels = {
   allow_once: '允许一次', allow_session: '本次会话总是允许', deny: '拒绝',
 };
 
-export function formatEvent(event: RuntimeEvent): string {
+export function formatEvent(event: RuntimeEvent | ({ type: 'attempt.end' } & TraceRecord)): string {
   switch (event.type) {
     case 'approval.requested': {
       const warning = event.dangerous ? ' · 危险命令，请仔细核对' : '';
@@ -29,6 +31,7 @@ export function formatEvent(event: RuntimeEvent): string {
     case 'compaction': return '已压缩较早回合，背景摘要已更新';
     case 'anchor': return '已重注状态锚点 · ' + event.key;
     case 'attempt.end': {
+      if (event.status === 'interrupted') return event.toolName + ' · ' + event.durationMs + ' ms · 已中断';
       const result = event.error ? '失败：' + event.error.message : event.abstractResult;
       return event.toolName + ' · ' + event.durationMs + ' ms · ' + result;
     }
@@ -43,11 +46,18 @@ export function formatStatus(
   model: string,
   messages: number,
   activeTool?: string,
-  watermark?: number,
+  watermark?: number | Watermark,
   approvalLevel?: ApprovalLevel,
 ) {
   let status = model + '  ·  上下文 ' + messages + ' 条消息';
-  if (watermark !== undefined) status += '  ·  水位 ' + Math.round(watermark * 100) + '%';
+  if (watermark !== undefined) {
+    const ratio = typeof watermark === 'number' ? watermark : watermark.ratio;
+    status += '  ·  水位 ' + Math.round(ratio * 100) + '%';
+    if (typeof watermark !== 'number') {
+      if (watermark.level === 'prune') status += '（微压缩阈值）';
+      if (watermark.level === 'compaction') status += '（压缩阈值）';
+    }
+  }
   if (activeTool) status += '  ·  ' + activeTool;
   if (approvalLevel) status += '  ·  审批 ' + approvalLevel;
   return status;

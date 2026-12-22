@@ -4,7 +4,7 @@ import Spinner from 'ink-spinner';
 import TextInput from 'ink-text-input';
 import { approvalLevels, type ApprovalRequest, type ApprovalDecision } from '../domain.js';
 import { approvalLabels, formatEvent, formatHistory, formatStatus } from '../render/events.js';
-import { renderMarkdown } from '../render/markdown.js';
+import { createMarkdownStreamRenderer } from '../render/stream.js';
 import type { Runtime, RuntimeEvent } from '../runtime/index.js';
 
 type CreateRuntime = (
@@ -51,6 +51,7 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
   const { exit } = useApp();
   const [input, setInput] = useState('');
   const [draft, setDraft] = useState('');
+  const [stream] = useState(createMarkdownStreamRenderer);
   const [activity, setActivity] = useState('');
   const [tool, setTool] = useState<string>();
   const [pending, setPending] = useState<PendingApproval>();
@@ -61,7 +62,7 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
 
   function onEvent(event: RuntimeEvent) {
     switch (event.type) {
-      case 'model.delta': setDraft(previous => previous + event.delta); break;
+      case 'model.delta': setDraft(stream.push(event.delta)); break;
       case 'approval.requested':
       case 'repair.start':
         setActivity(formatEvent(event));
@@ -83,6 +84,7 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
         append(formatEvent(event));
         break;
       case 'attempt.start':
+        stream.reset();
         setTool(event.toolName);
         setActivity(formatEvent(event));
         setDraft('');
@@ -94,10 +96,12 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
         break;
       case 'turn.start':
       case 'model.retry':
+        stream.reset();
         setDraft('');
         setActivity(formatEvent(event));
         break;
       case 'turn.end':
+        setPending(undefined);
         setDraft('');
         setActivity('');
         setTool(undefined);
@@ -114,10 +118,21 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
   const [lines, setLines] = useState(() => formatHistory(runtime.state.globalSummary, runtime.state.recentMessages));
   useEffect(() => () => runtime.close(), [runtime]);
 
+  function quit() {
+    runtime.close();
+    exit();
+  }
+
+  useInput((value, key) => {
+    if (!key.ctrl || value !== 'c') return;
+    if (activity) runtime.interrupt();
+    else quit();
+  });
+
   async function submit(value: string) {
     const prompt = value.trim();
     if (!prompt || activity) return;
-    if (prompt === '/exit' || prompt === 'exit') return exit();
+    if (prompt === '/exit' || prompt === 'exit') return quit();
     setInput('');
     append('› ' + prompt);
     const [command, valueText, extra] = prompt.split(/\s+/);
@@ -133,21 +148,21 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
       return;
     }
     const result = await runtime.turn(prompt);
-    if ('answer' in result) append(renderMarkdown(result.answer));
+    if ('answer' in result) append(stream.finish(result.answer));
   }
 
   return <Box flexDirection="column">
     <Static items={lines}>{(line, index) => <Text key={index}>{line}</Text>}</Static>
-    {draft && <Text>{renderMarkdown(draft)}</Text>}
+    {draft && <Text>{draft}</Text>}
     {pending ? <ApprovalPrompt key={pending.request.attemptId} {...pending} />
       : activity ? <Text color="cyan"><Spinner /> {activity}</Text> : <Box>
       <Text color="cyan">› </Text>
       <TextInput value={input} onChange={setInput} onSubmit={submit} placeholder="输入问题，/exit 退出" />
     </Box>}
-    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool, runtime.watermark(), runtime.getApprovalLevel())}</Text>
+    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool, runtime.watermarkStatus(), runtime.getApprovalLevel())}</Text>
   </Box>;
 }
 
 export async function startTui(createRuntime: CreateRuntime, model: string) {
-  await render(<App createRuntime={createRuntime} model={model} />).waitUntilExit();
+  await render(<App createRuntime={createRuntime} model={model} />, { exitOnCtrlC: false }).waitUntilExit();
 }

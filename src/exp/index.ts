@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { abortable } from '../abort.js';
 import { defaultPolicy, type ExperienceEntry, type ExperienceUpdate, type ToolError, type ToolSchema } from '../domain.js';
 import type { ModelClient } from '../model/index.js';
 
@@ -48,20 +49,21 @@ function failurePattern({ code, message }: ToolError) {
   return code.toLowerCase() + ': ' + normalized;
 }
 
-async function distill(model: ModelClient, toolName: string, error: ToolError) {
-  const { content } = await model.decide({
+async function distill(model: ModelClient, toolName: string, error: ToolError, signal: AbortSignal) {
+  const { content } = await abortable(signal, () => model.decide({
+    signal,
     messages: [
       { role: 'system', content: '根据工具错误，用一句简短的话说明下次调用前该做什么。只输出规避规则。' },
       { role: 'user', content: JSON.stringify({ toolName, error }) },
     ],
     tools: [], onDelta: () => {},
-  });
+  }));
   return content.trim().split(/\n|(?<=[。！？])|(?<=[.!?])\s/)[0].slice(0, 200);
 }
 
 export async function recordFailure(
   workspace: string, session: { projectId: string; sessionId: string; injectedExperiences: ExperienceEntry[] },
-  toolName: string, error: ToolError, model: ModelClient,
+  toolName: string, error: ToolError, model: ModelClient, signal: AbortSignal = new AbortController().signal,
 ): Promise<ExperienceUpdate[]> {
   const { projectId, sessionId } = session;
   const errorPattern = failurePattern(error);
@@ -95,7 +97,8 @@ export async function recordFailure(
   let avoidanceRule;
   const invalidArguments = error.code.toLowerCase() === 'invalid_arguments';
   if (!entry && !invalidArguments) {
-    const rule = await distill(model, toolName, error).catch(() => '');
+    const rule = await distill(model, toolName, error, signal).catch(() => '');
+    signal.throwIfAborted();
     avoidanceRule = rule || '调用 ' + toolName + ' 前检查输入，避免再次出现：' + error.message;
     // Another Session can update the store while the model is working.
     entries = listExperiences(workspace);

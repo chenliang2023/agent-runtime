@@ -23,10 +23,11 @@ export interface RepairRequest {
 }
 
 export interface ModelClient {
-  repair?(request: RepairRequest): Promise<string>;
+  repair?(request: RepairRequest, signal?: AbortSignal): Promise<string>;
   decide(request: {
     messages: Message[];
     tools: ToolSchema[];
+    signal?: AbortSignal;
     onDelta: (delta: string) => void;
   }): Promise<Decision>;
 }
