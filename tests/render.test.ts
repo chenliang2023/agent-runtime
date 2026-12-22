@@ -1,0 +1,79 @@
+import { stripVTControlCharacters as plain } from 'node:util';
+import { expect, test } from 'vitest';
+import { renderMarkdown } from '../src/render/markdown.js';
+import { formatEvent, formatStatus } from '../src/render/events.js';
+
+test('Markdown styles text and code and aligns a table with Chinese content', () => {
+  const output = renderMarkdown([
+    '# 计算', '', '- **答案** 和 *演示*，用 \u0060x\u0060', '', '1. 算式', '2. 结果', '',
+    '~~~js', 'const answer = 27;', '~~~', '', '| 工具 | value |', '| --- | --- |', '| calc | 27 |',
+  ].join('\n'));
+  const text = plain(output);
+  expect(text).toContain('计算');
+  expect(text).toContain('• 答案 和 演示，用 x');
+  expect(text).toContain('1. 算式\n2. 结果');
+  expect(text).toContain('const answer = 27;');
+  expect(output).toMatch(/\x1b\[\d+mconst\x1b/);
+  expect(text).toContain('工具 │ value');
+  expect(text).toContain('calc │ 27');
+});
+
+test('inline and display math use Unicode and preserve invalid LaTeX and code', () => {
+  const output = plain(renderMarkdown(String.raw`$\alpha_i^2 + \frac{1}{2} \le \sqrt{x}$
+
+$$
+\sum_{i=0}^{n} \int \ge \ne \times \div \pm \infty \to \beta
+$$
+
+$\notARealCommand{x}$
+
+~~~txt
+$x^2$
+~~~`));
+  expect(output).toContain('αᵢ²');
+  expect(output).toContain('1/2');
+  expect(output).toContain('√x');
+  for (const glyph of '≤∑ᵢ₌₀ⁿ∫≥≠×÷±∞→β') expect(output).toContain(glyph);
+  expect(output).toContain('$\\notARealCommand{x}$');
+  expect(output).toContain('$x^2$');
+});
+
+test('Attempt lines and status show tool, failure, timing and context', () => {
+  const start = { attemptId: 'a', turn: 1, toolName: 'calculator' };
+  expect(formatEvent({ ...start, type: 'attempt.start' })).toContain('calculator');
+  const end = formatEvent({
+    ...start, type: 'attempt.end', sessionId: 's', status: 'failed', durationMs: 12,
+    timestamp: 123, abstractResult: '缺少参数', error: { code: 'invalid_arguments', message: '缺少参数', retryable: false },
+  });
+  expect(end).toContain('12 ms');
+  expect(end).toContain('缺少参数');
+  expect(formatEvent({ type: 'turn.end', turn: 1, error: '网络错误' })).toContain('网络错误');
+  expect(formatStatus('deepseek-chat', 7, 'todo')).toMatch(/deepseek-chat.*7.*todo/);
+});
+
+test('ordinary comparisons in prose stay readable in a terminal', () => {
+  expect(plain(renderMarkdown('2 < 3 & 1 > 0'))).toBe('2 < 3 & 1 > 0');
+});
+
+test('inline formulas preserve adjacent currency amounts', () => {
+  const text = plain(renderMarkdown('It costs $10 and $20. $x$ and $\\alpha_i^2$'));
+  expect(text).toBe('It costs $10 and $20. x and αᵢ²');
+});
+
+test('display formulas keep Markdown markers and blank lines inside math', () => {
+  expect(plain(renderMarkdown('$$\n- x + y\n$$')).trim()).toBe('−x+y');
+  expect(plain(renderMarkdown('比较\n$$\na\n\n> b\n$$\n结束'))).toMatch(/比较\s+a>b\s+结束/);
+  expect(plain(renderMarkdown('$$\n# invalid\n$$'))).toContain('# invalid');
+});
+
+test('task list items keep their checked state', () => {
+  expect(plain(renderMarkdown('- [x] done\n- [ ] todo'))).toBe('• [x] done\n• [ ] todo');
+});
+
+test('MathML roots, upper and lower limits, and matrices keep their structure', () => {
+  expect(plain(renderMarkdown('$\\sqrt[3]{x}$'))).toBe('³√x');
+  expect(plain(renderMarkdown('$$\\lim_{x \\to 0} x$$')).trim()).toBe('lim_(x→0)x');
+  expect(plain(renderMarkdown('$x \\overset{2}{=} y$'))).toBe('x=²y');
+  const matrix = '$$\\begin{pmatrix}1 & 2 \\\\ 3 & 4\\end{pmatrix}$$';
+  expect(plain(renderMarkdown(matrix)).trim()).toBe('(1  2\n  3  4)');
+});

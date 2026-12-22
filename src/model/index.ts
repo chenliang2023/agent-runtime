@@ -1,0 +1,25 @@
+import type { ToolSchema } from '../domain.js';
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface Decision {
+  content: string;
+  toolCalls?: ToolCall[];
+}
+
+export type Message =
+  | { role: 'system' | 'user'; content: string }
+  | ({ role: 'assistant' } & Decision)
+  | { role: 'tool'; toolCallId: string; content: string };
+
+export interface ModelClient {
+  decide(request: {
+    messages: Message[];
+    tools: ToolSchema[];
+    onDelta: (delta: string) => void;
+  }): Promise<Decision>;
+}

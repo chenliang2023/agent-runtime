@@ -1,0 +1,48 @@
+import { readdir, readFile, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { ToolResult } from '../domain.js';
+import { failure } from './registry.js';
+
+interface DocQuery {
+  path?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+const docExtension = /\.(md|mdx|txt|rst|adoc|markdown)$/i;
+
+function isWorkspaceDoc(root: string, path: string) {
+  const local = relative(root, path);
+  return local !== '..' && !local.startsWith('..' + sep) && !isAbsolute(local) && docExtension.test(path);
+}
+
+async function listDocs(root: string, folder = ''): Promise<string[]> {
+  const files: string[] = [];
+  for (const entry of await readdir(join(root, folder), { withFileTypes: true })) {
+    const path = folder ? folder + '/' + entry.name : entry.name;
+    if (entry.isFile() && docExtension.test(path)) files.push(path);
+    if (entry.isDirectory() && (folder || path === 'docs')) {
+      files.push(...await listDocs(root, path));
+    }
+  }
+  return files.sort();
+}
+
+export async function readDocs(workspace: string, query: DocQuery): Promise<ToolResult> {
+  const root = await realpath(workspace);
+  if (!query.path) {
+    const files = await listDocs(root);
+    return { ok: true, summary: files.length + ' 份文档', content: files.join('\n') };
+  }
+  const resolved = resolve(root, query.path);
+  const invalidPath = () => failure('invalid_path', '只能读取工作区内的文档');
+  if (!isWorkspaceDoc(root, resolved)) return invalidPath();
+  const path = await realpath(resolved);
+  if (!isWorkspaceDoc(root, path)) return invalidPath();
+  const lines = (await readFile(path, 'utf8')).split(/\r?\n/);
+  const { startLine = 1, endLine = lines.length } = query;
+  if (startLine > endLine || endLine > lines.length) {
+    return failure('invalid_range', '有效行号为 1–' + lines.length);
+  }
+  return { ok: true, summary: relative(root, path), content: lines.slice(startLine - 1, endLine).join('\n') };
+}
