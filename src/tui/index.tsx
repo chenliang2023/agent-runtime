@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Box, Static, Text, render, useApp } from 'ink';
 import Spinner from 'ink-spinner';
 import TextInput from 'ink-text-input';
-import { formatEvent, formatStatus } from '../render/events.js';
+import { formatEvent, formatHistory, formatStatus } from '../render/events.js';
 import { renderMarkdown } from '../render/markdown.js';
 import type { Runtime, RuntimeEvent } from '../runtime/index.js';
 
@@ -11,7 +11,9 @@ type CreateRuntime = (onEvent: (event: RuntimeEvent) => void) => Runtime;
 function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: string }) {
   const { exit } = useApp();
   const [input, setInput] = useState('');
-  const [lines, setLines] = useState<string[]>([]);
+  const [runtime] = useState(() => createRuntime(onEvent));
+  const [lines, setLines] = useState(() => formatHistory(runtime.state.globalSummary, runtime.state.recentMessages));
+  useEffect(() => () => runtime.close(), [runtime]);
   const [draft, setDraft] = useState('');
   const [activity, setActivity] = useState('');
   const [tool, setTool] = useState<string>();
@@ -23,6 +25,10 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
   function onEvent(event: RuntimeEvent) {
     switch (event.type) {
       case 'model.delta': setDraft(previous => previous + event.delta); break;
+      case 'experience.injected':
+      case 'experience.updated':
+        append(formatEvent(event));
+        break;
       case 'attempt.start':
         setTool(event.toolName);
         setActivity(formatEvent(event));
@@ -45,8 +51,6 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
         if (event.error) append(formatEvent(event));
     }
   }
-
-  const [runtime] = useState(() => createRuntime(onEvent));
 
   async function submit(value: string) {
     const prompt = value.trim();

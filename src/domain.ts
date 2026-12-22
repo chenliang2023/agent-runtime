@@ -16,14 +16,35 @@ export interface ToolError {
 }
 
 export type ToolResult =
-  | { ok: true; summary: string; content: string }
-  | { ok: false; summary: string; error: ToolError };
+  | { ok: true; summary: string; content: string; spillPath?: string }
+  | { ok: false; summary: string; error: ToolError; spillPath?: string };
 
 export interface ToolCallSummary {
   toolName: string;
-  status: 'success' | 'failed';
+  status: 'success' | 'failed' | 'interrupted' | 'circuit_open';
   abstractResult: string;
   timestamp: number;
+}
+
+export interface ExperienceEntry {
+  id: string;
+  projectId: string;
+  toolName?: string;
+  errorPattern: string;
+  avoidanceRule: string;
+  status: 'recorded' | 'injectable';
+  hitCount: number;
+  seenSessions: string[];
+  lastSeen: number;
+}
+
+export interface ExperienceUpdate {
+  type: 'experience.updated';
+  id: string;
+  status: ExperienceEntry['status'];
+  toolName?: string;
+  errorPattern?: string;
+  reason?: 'created' | 'hit' | 'promoted' | 'demoted';
 }
 
 export const defaultPolicy = {
