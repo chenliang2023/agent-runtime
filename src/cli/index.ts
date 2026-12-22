@@ -3,27 +3,31 @@ import { stripVTControlCharacters } from 'node:util';
 import { Command, Option } from 'commander';
 import { config } from 'dotenv';
 import { approvalLevels, type ApprovalLevel } from '../domain.js';
-import { deepSeek } from '../model/deepseek.js';
-import { renderMarkdown } from '../render/markdown.js';
+import { formatExperiences, formatSessionList } from '../render/listings.js';
 import { formatTrace } from '../render/trace.js';
-import { clearExperiences, listExperiences, listSessions, prepareResume, Runtime } from '../runtime/index.js';
-import { followTrace, latestTraceSessionId, readTrace } from '../store/trace.js';
-import { createTools } from '../tools/index.js';
+import {
+  clearExperiences, followTrace, latestTraceSessionId, listExperiences, listSessions, readTrace,
+} from '../runtime/queries.js';
 
 config({ quiet: true });
 const workspace = process.cwd();
 const modelName = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
 
-async function openTui(sessionId?: string) {
-  const prepared = sessionId === undefined ? undefined : prepareResume(workspace, sessionId);
+async function openTui(id?: string) {
+  let initial;
+  if (id !== undefined) {
+    const { prepareResume } = await import('../runtime/index.js');
+    initial = prepareResume(workspace, id);
+  }
   if (!process.stdin.isTTY) throw new Error('请在交互式终端启动，或使用 agent run "问题"');
-  const name = prepared?.model ?? modelName;
-  const model = deepSeek(name);
-  const { startTui } = await import('../tui/index.js');
-  await startTui((onEvent, requestApproval) => {
-    const options = { model, tools: createTools(workspace), onEvent, requestApproval };
-    return prepared ? prepared.open(options) : new Runtime({ ...options, workspace, modelName: name });
-  }, name);
+  const { deepSeek } = await import('../model/deepseek.js');
+  const initialName = initial?.model ?? modelName;
+  deepSeek(initialName);
+  const [{ createTools }, { startTui }] = await Promise.all([import('../tools/index.js'), import('../tui/index.js')]);
+  await startTui({
+    workspace, tools: createTools(workspace), defaultModel: modelName, initial,
+    createModel: deepSeek,
+  });
 }
 
 const program = new Command().name('agent').description('Agent Runtime 终端助手');
@@ -63,6 +67,9 @@ program.command('run <prompt>').description('运行一个回合并输出回答')
   .addOption(new Option('--approval <level>', '审批级别').choices(approvalLevels))
   .option('--yes', '自动允许需要询问的操作')
   .action(async (prompt: string, options: { approval?: ApprovalLevel; yes?: boolean }) => {
+    const [{ Runtime }, { deepSeek }, { createTools }, { renderMarkdown }] = await Promise.all([
+      import('../runtime/index.js'), import('../model/deepseek.js'), import('../tools/index.js'), import('../render/markdown.js'),
+    ]);
     const runtime = new Runtime({
       workspace, model: deepSeek(modelName), modelName, tools: createTools(workspace), onEvent: () => {},
       policy: { approvalLevel: options.approval },
@@ -89,21 +96,13 @@ program.command('run <prompt>').description('运行一个回合并输出回答')
   });
 
 program.command('sessions').description('列出会话').action(() => {
-  const sessions = listSessions(workspace);
-  if (!sessions.length) console.log('暂无会话');
-  for (const { sessionId, model, updatedAt, turnCount, preview } of sessions) {
-    console.log(sessionId, new Date(updatedAt).toISOString(), model, turnCount + ' 回合', stripVTControlCharacters(preview));
-  }
+  console.log(formatSessionList(listSessions(workspace)));
 });
 program.command('resume <id>').description('恢复会话').action((id: string) => openTui(id));
 
 const experience = program.command('experience').description('管理避坑经验');
 experience.command('list').description('列出避坑经验').action(() => {
-  const entries = listExperiences(workspace);
-  if (!entries.length) console.log('暂无避坑经验');
-  for (const entry of entries) {
-    console.log(entry.id, entry.toolName ?? '*', entry.status, entry.hitCount + ' 次', stripVTControlCharacters(entry.avoidanceRule));
-  }
+  console.log(formatExperiences(listExperiences(workspace)));
 });
 experience.command('clear').description('清空经验库').action(() => {
   clearExperiences(workspace);
