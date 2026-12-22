@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import type {
   ApprovalDecision, ApprovalRequest, AttemptRef, Checkpoint, ExperienceEntry, ExperienceUpdate,
   ToolCallSummary, ToolError, ToolResult,
@@ -15,6 +16,7 @@ interface SessionInfo {
 }
 
 export interface SessionState extends SessionInfo {
+  readonly name: string;
   globalSummary: string;
   lastCompactionSeq: number;
   anchors: Record<string, string>;
@@ -42,6 +44,7 @@ type SessionEvent =
   | ExperienceUpdate
   | { type: 'experience.injection'; turn: number; ids: string[] }
   | ({ type: 'session.start' } & SessionInfo)
+  | { type: 'session.renamed'; name: string }
   | { type: 'turn.start'; turn: number }
   | { type: 'message.user'; turn: number; content: string }
   | ({ type: 'message.assistant'; turn: number } & Decision)
@@ -69,14 +72,35 @@ function sessionPath(workspace: string, id: string) {
   return join(workspace, '.agent', 'sessions', id + '.jsonl');
 }
 
+function cleanName(value: string) {
+  return stripVTControlCharacters(value).replace(/\s+/g, ' ').replace(/\p{Cc}/gu, '').trim();
+}
+
+function defaultName(content: string) {
+  const chars = Array.from(cleanName(content));
+  return chars.length > 40 ? chars.slice(0, 39).join('') + '…' : chars.join('') || '新会话';
+}
+
 class SessionLog {
-  constructor(private readonly path: string, private seq = 0, private separator = '') {}
+  constructor(private readonly path: string, private seq = 0, private separator = '', private title?: string) {}
+
+  get name() {
+    return this.title ?? '新会话';
+  }
+
+  rename(value: string) {
+    const name = cleanName(value);
+    if (!name) throw new Error('会话名称不能为空');
+    this.append({ type: 'session.renamed', name });
+    this.title = name;
+  }
 
   append<T extends SessionEvent>(event: T) {
     const timed = event.type === 'attempt.start' || event.type === 'approval.requested' || event.type === 'approval.decided';
     const entry = { ...event, seq: this.seq + 1, ...(timed ? { timestamp: Date.now() } : {}) };
     const line = JSON.stringify(entry) + '\n';
     appendFileSync(this.path, this.separator + line, { flag: event.type === 'session.start' ? 'wx' : 'a' });
+    if (event.type === 'message.user') this.title ??= defaultName(event.content);
     this.seq++;
     this.separator = '';
     return entry;
@@ -85,6 +109,7 @@ class SessionLog {
 
 function session({ sessionId, projectId, createdAt, model }: SessionInfo, log: SessionLog, turn = 0) {
   const state: SessionState = {
+    get name() { return log.name; },
     sessionId, projectId, createdAt, model, recentMessages: [], toolHistory: [],
     globalSummary: '', lastCompactionSeq: 0, anchors: {}, injectedExperiences: [],
     checkpoints: [], retry: { turn, perFingerprint: {}, sessionTotal: 0 },
@@ -112,6 +137,8 @@ type LoggedEvent = SessionEvent & { seq: number; timestamp?: number };
 
 function validEvent(event: LoggedEvent) {
   switch (event.type) {
+    case 'session.renamed':
+      return typeof event.name === 'string' && !!cleanName(event.name);
     case 'turn.start':
     case 'turn.end':
       return Number.isSafeInteger(event.turn);
@@ -168,12 +195,17 @@ function readLog(workspace: string, id: string) {
     }
   }
   if (!start) throw new Error('无效的会话日志 ' + id);
-  return { path, events, start, seq, turn, separator: data.endsWith('\n') ? '' : '\n' };
+  // Names belong to the entire Session, including events before the Keep Window.
+  const first = events.find(event => event.type === 'message.user');
+  const renamed = events.findLast(event => event.type === 'session.renamed');
+  const title = renamed ? cleanName(renamed.name) : first && defaultName(first.content);
+  const log = new SessionLog(path, seq, data.endsWith('\n') ? '' : '\n', title);
+  return { path, events, start, log, turn, first };
 }
 
 export function replaySession(workspace: string, id: string) {
-  const { path, events, start, seq, turn, separator } = readLog(workspace, id);
-  const restored = session(start, new SessionLog(path, seq, separator), turn);
+  const { events, start, log, turn } = readLog(workspace, id);
+  const restored = session(start, log, turn);
   const { state, turns, grants, pruneCandidates } = restored;
   const compaction = events.findLast(event => event.type === 'compaction');
   if (compaction) {
@@ -317,9 +349,9 @@ export function listSessions(workspace: string) {
   for (const file of readdirSync(directory, { withFileTypes: true })) {
     if (!file.isFile() || !file.name.endsWith('.jsonl')) continue;
     try {
-      const { path, events, start } = readLog(workspace, file.name.slice(0, -6));
-      const first = events.find(event => event.type === 'message.user');
+      const { path, events, start, log, first } = readLog(workspace, file.name.slice(0, -6));
       sessions.push({
+        name: log.name,
         sessionId: start.sessionId, createdAt: start.createdAt, updatedAt: statSync(path).mtimeMs,
         model: start.model, turnCount: events.filter(event => event.type === 'turn.start').length,
         preview: first?.content.trim().replace(/\s+/g, ' ').slice(0, 80) ?? '',

@@ -125,6 +125,11 @@ export class Runtime {
     this.closed = true;
   }
 
+  renameSession(name: string) {
+    if (this.closed) throw new Error('会话已关闭');
+    this.log.rename(name);
+  }
+
   getApprovalLevel() {
     return this.policy.approvalLevel;
   }

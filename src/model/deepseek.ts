@@ -1,4 +1,4 @@
-import OpenAI from 'openai';
+import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import type { Message, ModelClient } from './index.js';
 
@@ -20,13 +20,22 @@ function toMessage(message: Message): ChatCompletionMessageParam {
 export function deepSeek(model: string): ModelClient {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
   if (!apiKey) throw new Error('请在环境变量或 .env 中设置 DEEPSEEK_API_KEY');
-  const client = new OpenAI({
+  const options = {
     apiKey, baseURL: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com',
     maxRetries: 0, // The Runtime owns the single retry for each decision.
-  });
+  };
+  let client: OpenAI | undefined;
+  async function getCompletions() {
+    if (!client) {
+      const { default: OpenAI } = await import('openai');
+      client ??= new OpenAI(options);
+    }
+    return client.chat.completions;
+  }
   return {
     async repair(request, signal) {
-      const { choices } = await client.chat.completions.create({
+      const completions = await getCompletions();
+      const { choices } = await completions.create({
         model, response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: '根据工具定义和错误修正参数。仅输出修正后的 JSON 参数对象。' },
@@ -38,7 +47,8 @@ export function deepSeek(model: string): ModelClient {
       return choice.message.content;
     },
     async decide({ messages, tools, onDelta, signal }) {
-      const stream = client.chat.completions.stream({
+      const completions = await getCompletions();
+      const stream = completions.stream({
         model, messages: messages.map(toMessage),
         tools: tools.length ? tools.map(({ name, description, parameters }) => ({
           type: 'function', function: { name, description, parameters },

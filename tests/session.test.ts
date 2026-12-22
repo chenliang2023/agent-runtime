@@ -22,6 +22,51 @@ async function appendEvents(path: string, events: object[]) {
   await appendFile(path, events.map(event => JSON.stringify(event)).join('\n'));
 }
 
+test('the first logged user message names the Session even when the Turn fails', async () => {
+  const { options } = await setup(async () => { throw new Error('offline'); });
+  const original = new Runtime(options);
+  expect(original.state.name).toBe('新会话');
+  await original.turn('  \x1b[31m整理\x1b[0m\n   报告  ');
+  expect(original.state.name).toBe('整理 报告');
+  original.close();
+  const resumed = Runtime.resume(options);
+  expect(resumed.state).toStrictEqual(original.state);
+  await resumed.turn('其他问题');
+  expect(listSessions(options.workspace)[0].name).toBe('整理 报告');
+});
+
+test('long default names stop on a complete character and keep the logged message intact', async () => {
+  const { options } = await setup();
+  const original = new Runtime(options);
+  const prefix = '文'.repeat(38) + '𠮷';
+  const question = prefix + '后续问题';
+  await original.turn(question);
+  original.close();
+  expect(original.state.name).toBe(prefix + '…');
+  expect(listSessions(options.workspace)[0]).toMatchObject({ name: prefix + '…', preview: question });
+  expect(Runtime.resume(options).state.recentMessages[0].content).toBe(question);
+});
+
+test('renaming before the first Turn survives Compaction and preserves the original preview', async () => {
+  const { options, log } = await setup();
+  const original = new Runtime({ ...options, policy: { keepTurns: 1, compactionWatermark: 0 } });
+  expect(() => original.renameSession(' \x1b[31m ')).toThrow('名称');
+  original.renameSession('草稿');
+  original.renameSession('  一期\n\x1b[32m 验收\x1b[0m ');
+  await original.turn('原始问题');
+  await original.turn('继续');
+  original.close();
+  expect(original.state.lastCompactionSeq).toBeGreaterThan(0);
+  expect(original.state.name).toBe('一期 验收');
+  expect((await log()).filter(event => event.type === 'session.renamed')).toEqual([
+    { seq: 2, type: 'session.renamed', name: '草稿' },
+    { seq: 3, type: 'session.renamed', name: '一期 验收' },
+  ]);
+  expect(Runtime.resume(options).state).toStrictEqual(original.state);
+  expect(listSessions(options.workspace)[0]).toMatchObject({ name: '一期 验收', preview: '原始问题' });
+  expect(() => original.renameSession('覆盖')).toThrow('已关闭');
+});
+
 test('the Session Log appends a complete Turn and closes once, preserving the tool result', async () => {
   const call = { id: 'calc', name: 'calculator', arguments: '{"expression":"3+4"}' };
   const { options, log, path } = await setup(async ({ messages }) =>
@@ -66,6 +111,18 @@ test('prepareResume validates the ID and exposes the saved model before opening 
   expect(resumed.state).toStrictEqual(original.state);
   await resumed.turn('继续');
   expect((await log()).at(-1)).toMatchObject({ type: 'turn.end', turn: 2 });
+});
+
+test('opening a prepared Session cannot close the same log and reuse its next sequence', async () => {
+  expectTypeOf<RuntimeOptions>().not.toHaveProperty('previous');
+  const { options, log } = await setup();
+  const { workspace, sessionId, model, tools, onEvent } = options;
+  const legacyOptions = { model, tools, onEvent, previous: new Runtime(options) };
+  const resumed = prepareResume(workspace, sessionId).open(legacyOptions);
+  resumed.renameSession('继续调查');
+  resumed.close();
+  expect((await log()).map(event => event.seq)).toEqual([1, 2, 3]);
+  expect(listSessions(workspace)[0].name).toBe('继续调查');
 });
 
 test('Resume restores exact history, rolls back failed messages and continues sequence and Turn numbers', async () => {
@@ -143,6 +200,7 @@ test('Resume restores a live Compaction and continues from its Keep Window', asy
 
   const resumed = Runtime.resume({ ...options, policy });
   expect(resumed.state.globalSummary).toContain('目标：步骤1');
+  expect(resumed.state.name).toBe('开始');
   expect(resumed.state).toStrictEqual(original.state);
   expect(resumed.state.recentMessages.filter(message => message.role === 'user').map(message => message.content))
     .toEqual(['计算', '检查']);

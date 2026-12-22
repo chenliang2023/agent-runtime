@@ -1,11 +1,12 @@
+import { createRequire } from 'node:module';
 import { stripVTControlCharacters } from 'node:util';
 import { Chalk } from 'chalk';
-import { highlight, supportsLanguage } from 'cli-highlight';
 import { Marked } from 'marked';
 import stringWidth from 'string-width';
 import { renderMath } from './math.js';
 
 const color = new Chalk({ level: 1 });
+let highlighter: typeof import('cli-highlight') | undefined;
 const markdown = new Marked({
   extensions: [{
     name: 'displayFormula',
@@ -50,6 +51,7 @@ const markdown = new Marked({
       }).join('\n') + '\n\n';
     },
     code({ text, lang }) {
+      const { highlight, supportsLanguage } = highlighter ??= createRequire(import.meta.url)('cli-highlight');
       const language = lang?.split(/\s/)[0];
       if (language && !supportsLanguage(language)) return text + '\n\n';
       const theme = { keyword: color.magenta, string: color.green, number: color.cyan, comment: color.dim };
