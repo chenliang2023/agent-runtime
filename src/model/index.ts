@@ -1,4 +1,4 @@
-import type { ToolSchema } from '../domain.js';
+import type { ToolError, ToolSchema } from '../domain.js';
 
 export interface ToolCall {
   id: string;
@@ -16,7 +16,14 @@ export type Message =
   | ({ role: 'assistant' } & Decision)
   | { role: 'tool'; toolCallId: string; content: string };
 
+export interface RepairRequest {
+  tool: Pick<ToolSchema, 'name' | 'description' | 'parameters'>;
+  arguments: string;
+  error: Omit<ToolError, 'retryable'>;
+}
+
 export interface ModelClient {
+  repair?(request: RepairRequest): Promise<string>;
   decide(request: {
     messages: Message[];
     tools: ToolSchema[];

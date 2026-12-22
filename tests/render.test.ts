@@ -51,6 +51,28 @@ test('Attempt lines and status show tool, failure, timing and context', () => {
   expect(formatStatus('deepseek-chat', 7, 'todo')).toMatch(/deepseek-chat.*7.*todo/);
 });
 
+test('Repair call and Circuit break events identify the tool and outcome', () => {
+  const event = { turn: 1, attemptId: 'a', toolName: 'calculator' };
+  expect(formatEvent({ ...event, type: 'repair.start' })).toMatch(/修复.*calculator/);
+  expect(formatEvent({ ...event, type: 'repair.end', ok: true })).toMatch(/calculator.*修复完成/);
+  expect(formatEvent({ ...event, type: 'repair.end', ok: false })).toMatch(/calculator.*修复失败/);
+  expect(formatEvent({ ...event, type: 'circuit.open' })).toMatch(/calculator.*熔断/);
+});
+
+test('Approval requests, decisions and the status line show the active policy', () => {
+  const request = {
+    turn: 1, attemptId: 'a', toolName: 'shell', risk: 'exec', level: 'full-auto',
+    args: { command: 'git reset --hard' }, dangerous: true,
+  } as const;
+  const prompt = formatEvent({ ...request, type: 'approval.requested' });
+  expect(prompt).toMatch(/shell.*exec.*危险/);
+  expect(prompt).toContain('git reset --hard');
+  expect(formatEvent({ ...request, type: 'approval.decided', decision: 'allow_once' })).toContain('允许一次');
+  expect(formatEvent({ ...request, type: 'approval.decided', decision: 'allow_session' })).toContain('本次会话总是允许');
+  expect(formatEvent({ ...request, type: 'approval.decided', decision: 'deny' })).toMatch(/shell.*拒绝/);
+  expect(formatStatus('deepseek-chat', 4, 'shell', 'full-auto')).toMatch(/shell.*full-auto/);
+});
+
 test('ordinary comparisons in prose stay readable in a terminal', () => {
   expect(plain(renderMarkdown('2 < 3 & 1 > 0'))).toBe('2 < 3 & 1 > 0');
 });

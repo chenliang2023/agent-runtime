@@ -37,12 +37,24 @@ export async function readDocs(workspace: string, query: DocQuery): Promise<Tool
   const resolved = resolve(root, query.path);
   const invalidPath = () => failure('invalid_path', '只能读取工作区内的文档');
   if (!isWorkspaceDoc(root, resolved)) return invalidPath();
-  const path = await realpath(resolved);
+  let path: string;
+  try {
+    path = await realpath(resolved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const candidates = await listDocs(root);
+    return failure('not_found', '找不到指定文档', {
+      hint: candidates.length ? '可用文档：' + candidates.join(', ') : undefined,
+    });
+  }
   if (!isWorkspaceDoc(root, path)) return invalidPath();
   const lines = (await readFile(path, 'utf8')).split(/\r?\n/);
   const { startLine = 1, endLine = lines.length } = query;
   if (startLine > endLine || endLine > lines.length) {
-    return failure('invalid_range', '有效行号为 1–' + lines.length);
+    const validRange = '1–' + lines.length;
+    return failure('invalid_range', '有效行号为 ' + validRange, {
+      validRange, hint: '请确保 1 ≤ startLine ≤ endLine ≤ ' + lines.length,
+    });
   }
   return { ok: true, summary: relative(root, path), content: lines.slice(startLine - 1, endLine).join('\n') };
 }

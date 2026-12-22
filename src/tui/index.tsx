@@ -1,12 +1,51 @@
 import { useState } from 'react';
-import { Box, Static, Text, render, useApp } from 'ink';
+import { Box, Static, Text, render, useApp, useInput } from 'ink';
 import Spinner from 'ink-spinner';
 import TextInput from 'ink-text-input';
-import { formatEvent, formatStatus } from '../render/events.js';
+import { approvalLevels, type ApprovalRequest, type ApprovalDecision } from '../domain.js';
+import { approvalLabels, formatEvent, formatStatus } from '../render/events.js';
 import { renderMarkdown } from '../render/markdown.js';
 import type { Runtime, RuntimeEvent } from '../runtime/index.js';
 
-type CreateRuntime = (onEvent: (event: RuntimeEvent) => void) => Runtime;
+type CreateRuntime = (
+  onEvent: (event: RuntimeEvent) => void,
+  requestApproval: (request: ApprovalRequest) => Promise<ApprovalDecision>,
+) => Runtime;
+
+interface PendingApproval {
+  request: ApprovalRequest;
+  decide: (decision: ApprovalDecision) => void;
+}
+
+const approvalOptions = [
+  { choice: 'allow_once' as const, shortcut: 'y' },
+  { choice: 'allow_session' as const, shortcut: 'a' },
+  { choice: 'deny' as const, shortcut: 'n' },
+];
+
+function ApprovalPrompt({ request, decide }: PendingApproval) {
+  const options = request.dangerous
+    ? approvalOptions.filter(option => option.choice !== 'allow_session')
+    : approvalOptions;
+  const [selected, setSelected] = useState(0);
+  useInput((input, key) => {
+    if (key.escape) return decide('deny');
+    if (key.return) return decide(options[selected].choice);
+    if (key.upArrow || key.downArrow) {
+      const delta = key.upArrow ? -1 : 1;
+      return setSelected(index => (index + delta + options.length) % options.length);
+    }
+    const index = options.findIndex((option, i) => input.toLowerCase() === option.shortcut || input === String(i + 1));
+    if (index >= 0) decide(options[index].choice);
+  });
+  return <Box flexDirection="column">
+    <Text color={request.dangerous ? 'red' : 'yellow'}>{formatEvent({ type: 'approval.requested', ...request })}</Text>
+    {options.map((option, index) => <Text key={option.choice} inverse={selected === index}>
+      {index + 1}/{option.shortcut} {approvalLabels[option.choice]}
+    </Text>)}
+    <Text dimColor>↑↓ 选择，Enter 确定，Esc 拒绝</Text>
+  </Box>;
+}
 
 function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: string }) {
   const { exit } = useApp();
@@ -15,6 +54,7 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
   const [draft, setDraft] = useState('');
   const [activity, setActivity] = useState('');
   const [tool, setTool] = useState<string>();
+  const [pending, setPending] = useState<PendingApproval>();
 
   function append(line: string) {
     setLines(previous => [...previous, line]);
@@ -23,6 +63,18 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
   function onEvent(event: RuntimeEvent) {
     switch (event.type) {
       case 'model.delta': setDraft(previous => previous + event.delta); break;
+      case 'approval.requested':
+      case 'repair.start':
+        setActivity(formatEvent(event));
+        break;
+      case 'approval.decided':
+      case 'repair.end':
+      case 'circuit.open':
+        append(formatEvent(event));
+        setActivity(event.type === 'approval.decided' && event.decision !== 'deny'
+          ? formatEvent({ type: 'attempt.start', turn: event.turn, attemptId: event.attemptId, toolName: event.toolName })
+          : formatEvent({ type: 'turn.start', turn: event.turn }));
+        break;
       case 'attempt.start':
         setTool(event.toolName);
         setActivity(formatEvent(event));
@@ -46,7 +98,12 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
     }
   }
 
-  const [runtime] = useState(() => createRuntime(onEvent));
+  const [runtime] = useState(() => createRuntime(onEvent, request => new Promise(resolve => {
+    setPending({ request, decide: decision => {
+      setPending(undefined);
+      resolve(decision);
+    } });
+  })));
 
   async function submit(value: string) {
     const prompt = value.trim();
@@ -54,6 +111,18 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
     if (prompt === '/exit' || prompt === 'exit') return exit();
     setInput('');
     append('› ' + prompt);
+    const [command, valueText, extra] = prompt.split(/\s+/);
+    if (command === '/approval') {
+      const level = approvalLevels.find(option => option === valueText);
+      const usage = '用法：/approval <' + approvalLevels.join('|') + '>';
+      if (!valueText) append('当前审批级别：' + runtime.getApprovalLevel() + '\n' + usage);
+      else if (!level || extra) append(usage);
+      else {
+        runtime.setApprovalLevel(level);
+        append('审批级别已改为 ' + level);
+      }
+      return;
+    }
     const result = await runtime.turn(prompt);
     if ('answer' in result) append(renderMarkdown(result.answer));
   }
@@ -61,11 +130,12 @@ function App({ createRuntime, model }: { createRuntime: CreateRuntime; model: st
   return <Box flexDirection="column">
     <Static items={lines}>{(line, index) => <Text key={index}>{line}</Text>}</Static>
     {draft && <Text>{renderMarkdown(draft)}</Text>}
-    {activity ? <Text color="cyan"><Spinner /> {activity}</Text> : <Box>
+    {pending ? <ApprovalPrompt key={pending.request.attemptId} {...pending} />
+      : activity ? <Text color="cyan"><Spinner /> {activity}</Text> : <Box>
       <Text color="cyan">› </Text>
       <TextInput value={input} onChange={setInput} onSubmit={submit} placeholder="输入问题，/exit 退出" />
     </Box>}
-    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool)}</Text>
+    <Text dimColor>{formatStatus(model, runtime.state.recentMessages.length, tool, runtime.getApprovalLevel())}</Text>
   </Box>;
 }
 

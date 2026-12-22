@@ -5,6 +5,7 @@ import type { ToolCallSummary, ToolError } from '../domain.js';
 export interface Attempt extends ToolCallSummary {
   sessionId: string;
   attemptId: string;
+  requestId?: string;
   turn: number;
   durationMs: number;
   error?: ToolError;
