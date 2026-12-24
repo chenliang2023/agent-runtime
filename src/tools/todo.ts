@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import type { ToolResult } from '../domain.js';
-import { validateSessionId } from '../store/session.js';
+import { todoAnchorPath } from '../store/anchors.js';
 import { failure, type ToolExecutionContext } from './registry.js';
 
 interface Item { id: string; text: string; done: boolean }
@@ -13,16 +13,8 @@ type Action =
   | { action: 'update'; id: string; text: string }
   | { action: 'complete' | 'remove'; id: string };
 
-export function todoPath(workspace: string, sessionId?: string): string {
-  if (sessionId) {
-    validateSessionId(sessionId);
-    return join(workspace, '.agent', 'anchors', 'sessions', sessionId, 'todo.json');
-  }
-  return join(workspace, '.agent', 'anchors', 'todo.json');
-}
-
 export function todo(workspace: string, args: Action, context?: ToolExecutionContext): ToolResult {
-  const path = todoPath(workspace, context?.sessionId);
+  const path = todoAnchorPath(workspace, context?.sessionId);
   const directory = dirname(path);
   const items: Item[] = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : [];
   if (args.action === 'add') {

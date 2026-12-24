@@ -1,10 +1,11 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, onTestFinished, test } from 'vitest';
 import type { Message, ModelClient } from '../src/model/index.js';
 import { listSessions, Runtime } from '../src/runtime/index.js';
 import { readTrace } from '../src/runtime/queries.js';
+import { readAnchors, todoAnchorPath } from '../src/store/anchors.js';
 import { createTools } from '../src/tools/index.js';
 
 async function tempWorkspace() {
@@ -14,9 +15,9 @@ async function tempWorkspace() {
 }
 
 /**
- * Deterministic model simulating two independent user workflows:
- * - Window 1: check weather + add weather todo + pure/tool follow-up
- * - Window 2: write weekly report + add report todo + pure/tool follow-up
+ * Deterministic model simulating two independent Sessions in one workspace:
+ * - Session 1: check weather + manage weather todos + pure/tool follow-up
+ * - Session 2: write weekly report + manage report todos + pure/tool follow-up
  */
 function createScenarioModel(): ModelClient {
   return {
@@ -73,112 +74,122 @@ function createScenarioModel(): ModelClient {
   };
 }
 
-test('two independent Sessions in one workspace isolate history, todos, L4 anchors, traces, and follow-ups across Resume', async () => {
+test('two independent Sessions in one workspace isolate history, todos, L3/L4 anchors, traces, and follow-ups across Resume', async () => {
   const workspace = await tempWorkspace();
   const tools = createTools(workspace);
   const model = createScenarioModel();
 
-  // Window 1: check weather + record todo
-  const win1 = new Runtime({
+  // Seed a legacy workspace-level todo.json to ensure session-scoped todo.json takes precedence.
+  await mkdir(join(workspace, '.agent/anchors'), { recursive: true });
+  await writeFile(join(workspace, '.agent/anchors/todo.json'), '[{"id":"legacy","text":"工作区旧待办","done":false}]');
+
+  // Session 1: check weather + add todo
+  const session1 = new Runtime({
     workspace,
-    sessionId: 'window-weather',
+    sessionId: 'session-weather',
     model,
     tools,
     policy: { approvalLevel: 'auto-edit' },
     onEvent: () => {},
   });
-  const w1Turn1 = await win1.turn('查北京天气并记待办');
-  expect(w1Turn1).toMatchObject({ answer: expect.stringContaining('北京晴（模拟）记得防晒') });
+  expect(await session1.turn('查北京天气并记待办'))
+    .toMatchObject({ answer: expect.stringContaining('北京晴（模拟）记得防晒') });
 
-  // Window 2: write weekly report + record todo (same workspace!)
-  const win2 = new Runtime({
+  // Session 2: write weekly report + add todo (same workspace)
+  const session2 = new Runtime({
     workspace,
-    sessionId: 'window-report',
+    sessionId: 'session-report',
     model,
     tools,
     policy: { approvalLevel: 'auto-edit' },
     onEvent: () => {},
   });
-  const w2Turn1 = await win2.turn('写周报并记待办');
-  expect(w2Turn1).toMatchObject({ answer: expect.stringContaining('周五前提交周报') });
+  expect(await session2.turn('写周报并记待办'))
+    .toMatchObject({ answer: expect.stringContaining('周五前提交周报') });
 
-  // Pure conversation follow-up stays isolated per session.
-  expect(await win1.turn('我刚才聊的是什么？')).toEqual({ answer: '之前聊过：查北京天气并记待办' });
-  expect(await win2.turn('我刚才聊的是什么？')).toEqual({ answer: '之前聊过：写周报并记待办' });
+  // Pure conversation follow-up stays isolated per Session.
+  expect(await session1.turn('我刚才聊的是什么？')).toEqual({ answer: '之前聊过：查北京天气并记待办' });
+  expect(await session2.turn('我刚才聊的是什么？')).toEqual({ answer: '之前聊过：写周报并记待办' });
 
-  // Tool-backed follow-up sees only its own session's todos.
-  const w1Todos = await win1.turn('看看我的待办');
-  expect(w1Todos).toMatchObject({ answer: expect.stringContaining('北京晴（模拟）记得防晒') });
-  expect('answer' in w1Todos ? w1Todos.answer : '').not.toContain('周报');
+  // Tool-backed follow-up sees only its own Session's todos.
+  const s1Todos = await session1.turn('看看我的待办');
+  expect(s1Todos).toMatchObject({ answer: expect.stringContaining('北京晴（模拟）记得防晒') });
+  expect('answer' in s1Todos ? s1Todos.answer : '').not.toContain('周报');
 
-  const w2Todos = await win2.turn('看看我的待办');
-  expect(w2Todos).toMatchObject({ answer: expect.stringContaining('周五前提交周报') });
-  expect('answer' in w2Todos ? w2Todos.answer : '').not.toContain('北京');
+  const s2Todos = await session2.turn('看看我的待办');
+  expect(s2Todos).toMatchObject({ answer: expect.stringContaining('周五前提交周报') });
+  expect('answer' in s2Todos ? s2Todos.answer : '').not.toContain('北京');
 
-  win1.close();
-  win2.close();
+  // Mutating Session 1's todo (update / complete / remove) never affects Session 2.
+  const s1Raw = JSON.parse(await readFile(todoAnchorPath(workspace, 'session-weather'), 'utf8')) as Array<{ id: string }>;
+  expect(await tools.execute('todo', { action: 'update', id: s1Raw[0].id, text: '北京记得带伞' }, { sessionId: 'session-weather' }))
+    .toMatchObject({ ok: true });
+  expect(await tools.execute('todo', { action: 'complete', id: s1Raw[0].id }, { sessionId: 'session-weather' }))
+    .toMatchObject({ ok: true });
 
-  // Both sessions are listed independently with separate trace logs.
-  expect(listSessions(workspace).map(s => s.sessionId).sort()).toEqual(['window-report', 'window-weather']);
-  const trace1 = await readTrace(workspace, 'window-weather');
-  const trace2 = await readTrace(workspace, 'window-report');
-  expect(trace1.map(a => a.toolName)).toEqual(['weather', 'todo', 'todo']);
-  expect(trace2.map(a => a.toolName)).toEqual(['todo', 'todo']);
+  // L3 Compaction refreshes L4 anchors with each Session's own todo.json (never workspace legacy or sibling Session).
+  expect((await session1.manualCompact()).compacted).toBe(true);
+  expect(session1.state.anchors['todo.json']).toContain('北京记得带伞');
+  expect(session1.state.anchors['todo.json']).not.toContain('周报');
+  expect(session1.state.anchors['todo.json']).not.toContain('工作区旧待办');
 
-  // Resuming either session refreshes L4 anchors with only that session's todo.json.
-  let seenContext1: Message[] = [];
-  const resumed1 = Runtime.resume({
-    workspace,
-    sessionId: 'window-weather',
-    tools,
-    policy: { approvalLevel: 'auto-edit' },
-    onEvent: () => {},
-    model: {
-      async decide({ messages }) {
-        seenContext1 = messages;
-        return { content: '继续窗口 1' };
+  expect((await session2.manualCompact()).compacted).toBe(true);
+  expect(session2.state.anchors['todo.json']).toContain('周五前提交周报');
+  expect(session2.state.anchors['todo.json']).not.toContain('北京');
+  expect(session2.state.anchors['todo.json']).not.toContain('工作区旧待办');
+
+  session1.close();
+  session2.close();
+
+  // Both Sessions are listed independently with separate trace logs.
+  expect(listSessions(workspace).map(s => s.sessionId).sort()).toEqual(['session-report', 'session-weather']);
+  expect((await readTrace(workspace, 'session-weather')).map(a => a.toolName)).toEqual(['weather', 'todo', 'todo']);
+  expect((await readTrace(workspace, 'session-report')).map(a => a.toolName)).toEqual(['todo', 'todo']);
+
+  // Resuming each Session preserves its own L4 anchor and conversation context.
+  for (const [sessionId, expectedTodo, forbiddenText] of [
+    ['session-weather', '北京记得带伞', '周报'],
+    ['session-report', '周五前提交周报', '北京'],
+  ] as const) {
+    let seenContext: Message[] = [];
+    const resumed = Runtime.resume({
+      workspace,
+      sessionId,
+      tools,
+      policy: { approvalLevel: 'auto-edit' },
+      onEvent: () => {},
+      model: {
+        async decide({ messages }) {
+          seenContext = messages;
+          return { content: '继续 ' + sessionId };
+        },
       },
-    },
-  });
-  expect(await resumed1.turn('接着聊')).toEqual({ answer: '继续窗口 1' });
-  expect(resumed1.state.anchors['todo.json']).toContain('北京晴（模拟）记得防晒');
-  expect(resumed1.state.anchors['todo.json']).not.toContain('周报');
-  expect(seenContext1.some(m => m.role === 'system' && m.content.includes('北京晴（模拟）记得防晒'))).toBe(true);
-  resumed1.close();
+    });
+    expect(await resumed.turn('接着聊')).toEqual({ answer: '继续 ' + sessionId });
+    expect(resumed.state.anchors['todo.json']).toContain(expectedTodo);
+    expect(resumed.state.anchors['todo.json']).not.toContain(forbiddenText);
+    expect(seenContext.some(m => m.role === 'system' && m.content.includes(expectedTodo))).toBe(true);
+    resumed.close();
+  }
 
-  let seenContext2: Message[] = [];
-  const resumed2 = Runtime.resume({
-    workspace,
-    sessionId: 'window-report',
-    tools,
-    policy: { approvalLevel: 'auto-edit' },
-    onEvent: () => {},
-    model: {
-      async decide({ messages }) {
-        seenContext2 = messages;
-        return { content: '继续窗口 2' };
-      },
-    },
-  });
-  expect(await resumed2.turn('接着聊')).toEqual({ answer: '继续窗口 2' });
-  expect(resumed2.state.anchors['todo.json']).toContain('周五前提交周报');
-  expect(resumed2.state.anchors['todo.json']).not.toContain('北京');
-  expect(seenContext2.some(m => m.role === 'system' && m.content.includes('周五前提交周报'))).toBe(true);
-  resumed2.close();
+  // Removing Session 1's todo leaves Session 2 intact; blank session file does not leak workspace todos.
+  expect(await tools.execute('todo', { action: 'remove', id: s1Raw[0].id }, { sessionId: 'session-weather' }))
+    .toMatchObject({ ok: true });
+  await writeFile(todoAnchorPath(workspace, 'session-weather'), '   \n');
+  expect((await readAnchors(workspace, 'session-weather'))['todo.json']).toBeUndefined();
+  expect((await readAnchors(workspace, 'session-report'))['todo.json']).toContain('周五前提交周报');
 
-  // Verify on-disk session-scoped todo files are physically separate.
-  const file1 = await readFile(join(workspace, '.agent/anchors/sessions/window-weather/todo.json'), 'utf8');
-  const file2 = await readFile(join(workspace, '.agent/anchors/sessions/window-report/todo.json'), 'utf8');
-  expect(file1).toContain('北京');
-  expect(file1).not.toContain('周报');
-  expect(file2).toContain('周报');
-  expect(file2).not.toContain('北京');
+  // Invalid sessionId (empty or traversal) is rejected.
+  for (const badId of ['', '../escape']) {
+    expect(() => todoAnchorPath(workspace, badId)).toThrow(/无效的会话 ID/);
+    await expect(readAnchors(workspace, badId)).rejects.toThrow(/无效的会话 ID/);
+  }
 });
 
-test('maxStepsPerTurn bounds a single Turn cleanly and produces a stage summary without affecting another Session', async () => {
+test('maxStepsPerTurn bounds one Session cleanly without restricting an independent Session', async () => {
   const workspace = await tempWorkspace();
   const tools = createTools(workspace);
-  let step = 0;
+  let boundedStep = 0;
   const bounded = new Runtime({
     workspace,
     sessionId: 'bounded-session',
@@ -188,15 +199,38 @@ test('maxStepsPerTurn bounds a single Turn cleanly and produces a stage summary 
     model: {
       async decide({ tools: available }) {
         if (!available.length) return { content: '已达到步数上限，已完成 2 次计算。' };
-        step++;
+        boundedStep++;
         return {
           content: '',
-          toolCalls: [{ id: 'c' + step, name: 'calculator', arguments: JSON.stringify({ expression: `${step}+1` }) }],
+          toolCalls: [{ id: 'b' + boundedStep, name: 'calculator', arguments: JSON.stringify({ expression: `${boundedStep}+1` }) }],
         };
       },
     },
   });
+
+  let freeStep = 0;
+  const unbounded = new Runtime({
+    workspace,
+    sessionId: 'unbounded-session',
+    tools,
+    policy: { maxStepsPerTurn: 0 },
+    onEvent: () => {},
+    model: {
+      async decide() {
+        if (freeStep === 3) return { content: '已完成 3 次计算' };
+        freeStep++;
+        return {
+          content: '',
+          toolCalls: [{ id: 'u' + freeStep, name: 'calculator', arguments: JSON.stringify({ expression: `${freeStep}*2` }) }],
+        };
+      },
+    },
+  });
+
   expect(await bounded.turn('连续算')).toEqual({ answer: '已达到步数上限，已完成 2 次计算。' });
   expect(bounded.state.toolHistory).toHaveLength(2);
+  expect(await unbounded.turn('连续算三次')).toEqual({ answer: '已完成 3 次计算' });
+  expect(unbounded.state.toolHistory).toHaveLength(3);
   bounded.close();
+  unbounded.close();
 });
