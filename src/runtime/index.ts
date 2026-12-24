@@ -3,7 +3,7 @@ import { abortable } from '../abort.js';
 import { computeWatermark, loadRuntimePolicy } from '../config.js';
 import type {
   ApprovalDecision, ApprovalLevel, ApprovalRequest, AttemptRef, ExperienceUpdate, RuntimePolicy,
-  ToolCallSummary, ToolError, ToolResult, ToolSchema,
+  ThinkingLevel, ToolCallSummary, ToolError, ToolResult, ToolSchema,
 } from '../domain.js';
 import { recordFailure, selectExperiences } from '../exp/index.js';
 import type { Decision, Message, ModelClient, ToolCall } from '../model/index.js';
@@ -24,6 +24,7 @@ export type RuntimeEvent =
   | ExperienceUpdate
   | { type: 'experience.injected'; turn: number; ids: string[] }
   | { type: 'turn.start'; turn: number }
+  | { type: 'model.thinking'; delta: string }
   | { type: 'model.delta'; delta: string }
   | { type: 'model.retry' }
   | ({ type: 'approval.requested' } & ApprovalRequest)
@@ -45,6 +46,7 @@ export interface RuntimeOptions {
   sessionId?: string;
   projectId?: string;
   modelName?: string;
+  thinking?: ThinkingLevel;
   policy?: Partial<RuntimePolicy>;
   model: ModelClient;
   tools: ToolRegistry;
@@ -101,6 +103,8 @@ function fingerprint(call: ToolCall) {
 export class Runtime {
   readonly state;
   readonly policy: RuntimePolicy;
+  private model: ModelClient;
+  private thinking: ThinkingLevel;
   private active?: AbortController;
   private readonly log;
   private readonly grants;
@@ -112,6 +116,8 @@ export class Runtime {
   constructor(options: RuntimeOptions);
   constructor(private readonly options: RuntimeOptions & { [resumedSession]?: ReturnType<typeof replaySession> }) {
     this.policy = loadRuntimePolicy(options.workspace, { overrides: options.policy });
+    this.model = options.model;
+    this.thinking = options.thinking ?? 'auto';
     const session = options[resumedSession] ?? startSession(options);
     this.state = session.state;
     this.log = session.log;
@@ -142,6 +148,61 @@ export class Runtime {
 
   setApprovalLevel(level: ApprovalLevel) {
     this.policy.approvalLevel = level;
+  }
+
+  getThinkingLevel(): ThinkingLevel {
+    return this.thinking;
+  }
+
+  setThinkingLevel(level: ThinkingLevel) {
+    this.thinking = level;
+  }
+
+  setModel(model: ModelClient, modelName: string) {
+    if (this.closed) throw new Error('会话已关闭');
+    this.model = model;
+    if (this.state.model !== modelName) {
+      this.log.setModel(modelName);
+      this.state.model = modelName;
+    }
+  }
+
+  getToolDefinitions(): ToolSchema[] {
+    return this.options.tools.definitions();
+  }
+
+  private async executeCompaction(count: number, signal: AbortSignal): Promise<string> {
+    const history = this.state.recentMessages;
+    const firstKept = this.turns[count];
+    const boundary = firstKept ? history.indexOf(firstKept.user) : history.length;
+    const summaries = this.turns.slice(0, count).flatMap(turn => turn.summaries);
+    const baseSummary = await abortable(signal, () =>
+      compact(this.model, this.state.globalSummary, history.slice(0, boundary), summaries, signal));
+    signal.throwIfAborted();
+    const replayFromSeq = firstKept ? firstKept.seq : this.log.nextSeq + 1;
+    const event = this.log.append({ type: 'compaction', baseSummary, replayFromSeq });
+    this.state.globalSummary = baseSummary;
+    this.state.lastCompactionSeq = event.seq;
+    this.turns.splice(0, count);
+    history.splice(0, boundary);
+    this.options.onEvent(event);
+    await this.refreshAnchors();
+    return baseSummary;
+  }
+
+  async manualCompact(signal?: AbortSignal): Promise<{ compacted: true; summary: string; turns: number } | { compacted: false; message: string }> {
+    if (this.closed) throw new Error('会话已关闭');
+    if (this.active) throw new Error('已有回合正在执行');
+    if (!this.turns.length) return { compacted: false, message: '当前会话暂无可压缩的对话历史' };
+    this.active = new AbortController();
+    const effectiveSignal = signal ? AbortSignal.any([this.active.signal, signal]) : this.active.signal;
+    try {
+      const count = this.turns.length > 1 ? this.turns.length - 1 : 1;
+      const summary = await this.executeCompaction(count, effectiveSignal);
+      return { compacted: true, summary, turns: count };
+    } finally {
+      this.active = undefined;
+    }
   }
 
   private messages(instruction = system): Message[] {
@@ -200,22 +261,10 @@ export class Runtime {
     const count = this.turns.length - Math.max(1, this.policy.keepTurns);
     if (count <= 0) return;
     const { level } = this.watermarkStatus();
-    const firstKept = this.turns[count];
-    const history = this.state.recentMessages;
-    const boundary = history.indexOf(firstKept.user);
     if (level === 'compaction') {
-      const summaries = this.turns.slice(0, count).flatMap(turn => turn.summaries);
-      const baseSummary = await abortable(signal, () =>
-        compact(this.options.model, this.state.globalSummary, history.slice(0, boundary), summaries, signal));
-      signal.throwIfAborted();
-      const event = this.log.append({ type: 'compaction', baseSummary, replayFromSeq: firstKept.seq });
-      this.state.globalSummary = baseSummary;
-      this.state.lastCompactionSeq = event.seq;
-      this.turns.splice(0, count);
-      history.splice(0, boundary);
-      this.options.onEvent(event);
-      await this.refreshAnchors();
+      await this.executeCompaction(count, signal);
     } else if (level === 'prune') {
+      const boundary = this.state.recentMessages.indexOf(this.turns[count].user);
       this.prune(boundary);
     }
   }
@@ -305,7 +354,7 @@ export class Runtime {
   }
 
   private async decide(signal: AbortSignal, summaryReason?: string): Promise<Decision> {
-    const { model, tools, onEvent } = this.options;
+    const { tools, onEvent } = this.options;
     const instruction = summaryReason
       ? summaryReason + '。请用用户的语言给出阶段总结，说明已完成的工作和待办，直接作答，不再调用工具。'
       : system;
@@ -313,10 +362,16 @@ export class Runtime {
     for (let retry = 0; ; retry++) {
       let streaming = true;
       try {
-        const decision = await abortable(signal, () => model.decide({
-          signal, messages: this.messages(instruction), tools: summaryReason ? [] : tools.definitions(),
+        const decision = await abortable(signal, () => this.model.decide({
+          signal,
+          thinking: this.thinking,
+          messages: this.messages(instruction),
+          tools: summaryReason ? [] : tools.definitions(),
           onDelta: delta => {
             if (streaming && !signal.aborted) onEvent({ type: 'model.delta', delta });
+          },
+          onThinking: delta => {
+            if (streaming && !signal.aborted) onEvent({ type: 'model.thinking', delta });
           },
         }));
         if (!fallback) return decision;
@@ -382,7 +437,8 @@ export class Runtime {
   }
 
   private async execute(turn: number, call: ToolCall, signal: AbortSignal, previousRead?: ReadStreak) {
-    const { model, tools, onEvent } = this.options;
+    const { tools, onEvent } = this.options;
+    const model = this.model;
     const schema = tools.getSchema(call.name);
     const key = fingerprint(call);
     let raw = call.arguments;
@@ -513,7 +569,7 @@ export class Runtime {
     onEvent({ type: 'attempt.end', ...attempt });
     signal.throwIfAborted();
     if (!result.ok && result.error.code !== 'permission_denied') {
-      const updates = await recordFailure(workspace, this.state, call.name, result.error, this.options.model, signal);
+      const updates = await recordFailure(workspace, this.state, call.name, result.error, this.model, signal);
       const demoted = new Set(updates.filter(update => update.reason === 'demoted').map(update => update.id));
       if (demoted.size) {
         this.state.injectedExperiences = this.state.injectedExperiences.filter(entry => !demoted.has(entry.id));
