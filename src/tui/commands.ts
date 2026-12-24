@@ -38,7 +38,7 @@ interface Command {
 }
 
 export function parseInput(value: string): Command | { prompt: string } {
-  const prompt = value.trim();
+  const prompt = value.replace(/\r\n?/g, '\n').trim();
   if (prompt === 'exit') return { command: '/exit', args: '' };
   if (prompt.startsWith('//')) return { prompt: prompt.slice(1) };
   const command = /^\/[a-zA-Z0-9_-]+(?=\s|$)/.exec(prompt)?.[0];

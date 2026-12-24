@@ -130,7 +130,7 @@ export function formatSlashHelp(): string {
     return `${spec.name}${aliasText}${argsText}  ${spec.description}`;
   });
   lines.push(
-    '用 // 开头发送以 / 开头的原文    Ctrl+T 切换思考强度    Ctrl+O 展开/收起思考    Ctrl+B 开关侧栏    Ctrl+C 中断回合或退出',
+    '用 // 开头发送以 / 开头的原文    Ctrl+T 切换思考强度    Ctrl+O 展开/收起思考    Ctrl+E 展开/收起工具与代码    Ctrl+B 开关侧栏    Ctrl+C 中断回合或退出',
   );
   return lines.join('\n');
 }

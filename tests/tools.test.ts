@@ -112,12 +112,26 @@ test('todo changes persist across Tool Registries and invalid updates preserve t
   expect(await run({ action: 'list' })).toEqual([]);
 });
 
-test('the five model tools expose their kinds, risks and schemas', () => {
+test('the built-in model tools expose their kinds, risks and schemas', () => {
   const definitions = createTools('.').definitions();
-  expect(definitions.map(tool => tool.name).sort()).toEqual(['calculator', 'read_docs', 'search', 'todo', 'weather']);
+  expect(definitions.map(tool => tool.name).sort()).toEqual([
+    'calculator', 'edit_file', 'list_dir', 'read_docs', 'read_file', 'search', 'shell', 'todo', 'weather', 'write_file',
+  ]);
+  const expected: Record<string, [string, string]> = {
+    calculator: ['readonly', 'read'],
+    search: ['readonly', 'read'],
+    weather: ['readonly', 'read'],
+    read_docs: ['readonly', 'read'],
+    list_dir: ['readonly', 'read'],
+    read_file: ['readonly', 'read'],
+    todo: ['mutating', 'write'],
+    write_file: ['mutating', 'write'],
+    edit_file: ['mutating', 'write'],
+    shell: ['mutating', 'exec'],
+  };
   for (const tool of definitions) {
     expect(tool.parameters.type).toBe('object');
-    expect([tool.kind, tool.risk]).toEqual(tool.name === 'todo' ? ['mutating', 'write'] : ['readonly', 'read']);
+    expect([tool.kind, tool.risk]).toEqual(expected[tool.name]);
   }
 });
 

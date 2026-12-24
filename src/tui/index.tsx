@@ -19,10 +19,17 @@ import { createFilteredStdin, enterAlternateScreen, type GlobalShortcut, type Mo
 import { completeSlashCommand, filterSlashCommands, type SlashCommandSpec } from './slash-menu.js';
 import {
   buildViewportLines,
+  expandPastedTokens,
+  formatTurnCompleteLine,
   historyToTranscript,
-  hitTestThinking,
+  hitTestCollapsible,
+  makePasteToken,
   maskSensitiveCommandEcho,
   sliceViewport,
+  splitAssistantContent,
+  toggleCollapsibleItems,
+  type CollapsibleKind,
+  type ToolGroupEntry,
   type TranscriptItem,
   type ViewportLine,
 } from './viewport.js';
@@ -37,6 +44,7 @@ interface PendingApproval {
 interface InputEvents {
   subscribeMouse: (listener: (event: MouseEvent) => void) => () => void;
   subscribeShortcut: (listener: (shortcut: GlobalShortcut) => void) => () => void;
+  subscribePaste: (listener: (text: string, forwardToInput: (raw: string) => void) => void) => () => void;
 }
 
 const PANEL_HEIGHT: Record<PanelName, number> = {
@@ -45,6 +53,8 @@ const PANEL_HEIGHT: Record<PanelName, number> = {
   thinking: 10,
   theme: 6,
 };
+
+const STREAM_THROTTLE_MS = 50;
 
 function truncateLine(text: string, maxWidth: number): string {
   const width = Math.max(4, maxWidth);
@@ -155,9 +165,17 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [scrollFromBottom, setScrollFromBottom] = useState(0);
   const [, setSettingsTick] = useState(0);
+
   const submitting = useRef(false);
   const itemSeq = useRef(0);
+  const pasteSeq = useRef(0);
+  const pastedMap = useRef(new Map<string, string>());
   const activeThinkingId = useRef<string | undefined>(undefined);
+  const activeToolGroupId = useRef<string | undefined>(undefined);
+  const turnStartedAtRef = useRef<number>(0);
+  const turnToolCountRef = useRef<number>(0);
+  const pendingDeltaRef = useRef('');
+  const deltaTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   function nextId(prefix: string) {
     return `${prefix}-${++itemSeq.current}`;
@@ -168,9 +186,26 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     setInputKey(k => k + 1);
   }
 
-  function appendItem(item: TranscriptItem) {
-    setItems(prev => [...prev, item]);
+  function appendItems(...next: TranscriptItem[]) {
+    if (!next.length) return;
+    setItems(prev => [...prev, ...next]);
     setScrollFromBottom(0);
+  }
+
+  function clearDeltaTimer(clearPending = true) {
+    if (deltaTimerRef.current) {
+      clearTimeout(deltaTimerRef.current);
+      deltaTimerRef.current = undefined;
+    }
+    if (clearPending) pendingDeltaRef.current = '';
+  }
+
+  function flushPendingDelta() {
+    clearDeltaTimer(false);
+    const chunk = pendingDeltaRef.current;
+    if (!chunk) return;
+    pendingDeltaRef.current = '';
+    setDraft(stream.push(chunk));
   }
 
   function finalizeActiveThinking() {
@@ -185,10 +220,43 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     ));
   }
 
-  function resetTurn() {
+  function finalizeActiveToolGroup() {
+    const id = activeToolGroupId.current;
+    if (!id) return;
+    activeToolGroupId.current = undefined;
+    setItems(prev => prev.map(item =>
+      item.id === id && item.kind === 'tool-group' ? { ...item, active: false } : item,
+    ));
+  }
+
+  function recordToolEntry(entry: ToolGroupEntry, finishedAttemptId?: string) {
+    const currentId = activeToolGroupId.current;
+    if (!currentId) {
+      const id = nextId('tools');
+      activeToolGroupId.current = id;
+      appendItems({ id, kind: 'tool-group', entries: [entry], expanded: false, active: entry.status === 'running' });
+      return;
+    }
+    setItems(prev => prev.map(item => {
+      if (item.id !== currentId || item.kind !== 'tool-group') return item;
+      // Remove the transient running placeholder by attemptId and append completion at the end to preserve order.
+      const entries = finishedAttemptId
+        ? item.entries.filter(e => !(e.attemptId === finishedAttemptId && e.status === 'running'))
+        : [...item.entries];
+      entries.push(entry);
+      const stillRunning = entries.some(e => e.status === 'running');
+      return { ...item, entries, active: stillRunning };
+    }));
+  }
+
+  function resetTurn(clearDraft = true) {
+    clearDeltaTimer();
     finalizeActiveThinking();
-    stream.reset();
-    setDraft('');
+    finalizeActiveToolGroup();
+    if (clearDraft) {
+      stream.reset();
+      setDraft('');
+    }
     setActivity('');
     setTool(undefined);
     setPending(undefined);
@@ -197,11 +265,12 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
   function onEvent(event: RuntimeEvent) {
     switch (event.type) {
       case 'model.thinking': {
+        finalizeActiveToolGroup();
         const currentId = activeThinkingId.current;
         if (!currentId) {
           const id = nextId('think');
           activeThinkingId.current = id;
-          appendItem({
+          appendItems({
             id,
             kind: 'thinking',
             text: event.delta,
@@ -220,42 +289,86 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
       }
       case 'model.delta':
         finalizeActiveThinking();
-        setDraft(stream.push(event.delta));
+        finalizeActiveToolGroup();
+        pendingDeltaRef.current += event.delta;
+        if (!deltaTimerRef.current) {
+          deltaTimerRef.current = setTimeout(flushPendingDelta, STREAM_THROTTLE_MS);
+        }
         break;
       case 'approval.requested':
         break;
       case 'turn.start':
+        turnStartedAtRef.current = Date.now();
+        turnToolCountRef.current = 0;
+        clearDeltaTimer();
+        finalizeActiveThinking();
+        finalizeActiveToolGroup();
+        stream.reset();
+        setDraft('');
+        setActivity(formatRail(event));
+        break;
       case 'model.retry':
-      case 'attempt.start':
+        clearDeltaTimer();
         finalizeActiveThinking();
         stream.reset();
         setDraft('');
-        if (event.type === 'attempt.start') setTool(event.toolName);
         setActivity(formatRail(event));
         break;
+      case 'attempt.start':
+        clearDeltaTimer();
+        finalizeActiveThinking();
+        stream.reset();
+        setDraft('');
+        setTool(event.toolName);
+        setActivity(formatRail(event));
+        recordToolEntry({
+          attemptId: event.attemptId,
+          text: formatRail(event),
+          toolName: event.toolName,
+          status: 'running',
+        });
+        break;
+      case 'attempt.end': {
+        turnToolCountRef.current += 1;
+        setTool(undefined);
+        recordToolEntry({
+          attemptId: event.attemptId,
+          text: formatRail(event),
+          toolName: event.toolName,
+          status: event.status,
+          durationMs: event.durationMs,
+          summary: event.abstractResult,
+        }, event.attemptId);
+        setActivity(formatRail({ type: 'turn.start', turn: event.turn }));
+        break;
+      }
       case 'approval.decided':
       case 'repair.start':
       case 'repair.end':
-      case 'circuit.open':
-      case 'attempt.end': {
+      case 'circuit.open': {
         const line = formatRail(event);
-        if (line) appendItem({ id: nextId('rail'), kind: 'rail', text: line });
-        if (event.type === 'attempt.end') setTool(undefined);
+        if (line) recordToolEntry({ text: line });
         setActivity(event.type === 'approval.decided' && event.decision !== 'deny'
           ? formatRail({ type: 'attempt.start', turn: event.turn, attemptId: event.attemptId, toolName: event.toolName })
           : formatRail({ type: 'turn.start', turn: event.turn }));
         break;
       }
+      case 'spill': {
+        const line = formatRail(event);
+        if (line) recordToolEntry({ text: line });
+        break;
+      }
       case 'turn.end':
-        resetTurn();
+        // Keep streamed draft visible on success until submit() swaps in the final items atomically.
+        resetTurn(!!event.error);
         if (event.error) {
           const line = formatRail(event);
-          if (line) appendItem({ id: nextId('rail'), kind: 'rail', text: line });
+          if (line) appendItems({ id: nextId('rail'), kind: 'rail', text: line });
         }
         break;
       default: {
         const line = formatRail(event);
-        if (line) appendItem({ id: nextId('rail'), kind: 'rail', text: line });
+        if (line) appendItems({ id: nextId('rail'), kind: 'rail', text: line });
       }
     }
   }
@@ -286,7 +399,10 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     historyToTranscript(state.globalSummary, state.recentMessages, 'init'),
   );
 
-  useEffect(() => () => session.runtime.close(), [session]);
+  useEffect(() => () => {
+    clearDeltaTimer();
+    session.runtime.close();
+  }, [session]);
 
   const slashMatches = useMemo(() => {
     if (pending || activePanel || activity || menuDismissed) return null;
@@ -301,16 +417,8 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     setMenuIndex(0);
   }
 
-  function toggleThinkingBlock(id?: string) {
-    setItems(prev => {
-      const targetId = id ?? [...prev].reverse().find(item => item.kind === 'thinking')?.id;
-      if (!targetId) return prev;
-      return prev.map(item =>
-        item.id === targetId && item.kind === 'thinking'
-          ? { ...item, expanded: !item.expanded }
-          : item,
-      );
-    });
+  function toggleCollapsible(id?: string, preferredKinds?: ReadonlyArray<CollapsibleKind>) {
+    setItems(prev => toggleCollapsibleItems(prev, id, preferredKinds));
   }
 
   // Exact layout math ensuring header + middle + bottom + footer <= rows so Alternate Screen never scrolls.
@@ -339,8 +447,8 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     if (!combinedItems.length) {
       return [
         { text: `${theme.icons.title} 欢迎来到 agent-runtime · ${theme.label}`, kind: 'system' },
-        { text: '直接输入问题开始对话，输入 / 弹出全部命令菜单（/endpoint 配中转站，/thinking 调思考强度）。', kind: 'system' },
-        { text: '快捷键：Ctrl+T 切换思考强度 · Ctrl+O 展开/收起思考 · Ctrl+B 开关侧栏 · PgUp/PgDn 或滚轮翻页。', kind: 'system' },
+        { text: '直接输入或粘贴多行问题开始对话，输入 / 弹出全部命令菜单（/endpoint 配中转站，/thinking 调思考强度）。', kind: 'system' },
+        { text: '快捷键：Ctrl+T 思考强度 · Ctrl+O 展开思考 · Ctrl+E 展开工具/代码 · Ctrl+B 侧栏 · PgUp/PgDn 翻页。', kind: 'system' },
       ];
     }
     return buildViewportLines(combinedItems, mainInnerWidth);
@@ -358,6 +466,9 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     mainOuterWidth,
     maxScroll: viewport.maxScroll,
     blocked: !!pending || !!activePanel,
+    pendingApproval: !!pending,
+    textModalOpen: activePanel === 'endpoint' || activePanel === 'model',
+    busy: !!activity || !!pending || !!activePanel,
   });
   liveRef.current = {
     visible: viewport.visible,
@@ -365,6 +476,9 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     mainOuterWidth,
     maxScroll: viewport.maxScroll,
     blocked: !!pending || !!activePanel,
+    pendingApproval: !!pending,
+    textModalOpen: activePanel === 'endpoint' || activePanel === 'model',
+    busy: !!activity || !!pending || !!activePanel,
   };
 
   useEffect(() => {
@@ -378,8 +492,8 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
         return;
       }
       if (event.type === 'click' && event.col <= ctx.mainOuterWidth) {
-        const hitId = hitTestThinking(ctx.visible, event.row, ctx.contentTopRow);
-        if (hitId) toggleThinkingBlock(hitId);
+        const hitId = hitTestCollapsible(ctx.visible, event.row, ctx.contentTopRow);
+        if (hitId) toggleCollapsible(hitId);
       }
     });
     const offShortcut = events.subscribeShortcut(shortcut => {
@@ -387,16 +501,38 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
       if (shortcut === 'ctrl-b') {
         setSidebarOpen(prev => !prev);
       } else if (shortcut === 'ctrl-o') {
-        toggleThinkingBlock();
+        toggleCollapsible(undefined, ['thinking']);
+      } else if (shortcut === 'ctrl-e') {
+        toggleCollapsible(undefined, ['tool-group', 'code-block']);
       } else if (shortcut === 'ctrl-t') {
         const next = nextThinkingLevel(session.runtime.getThinkingLevel());
         session.selectThinking(next);
-        appendItem({ id: nextId('sys'), kind: 'system', text: `思考强度已切换为 ${next}（已保存为全局默认）` });
+        appendItems({ id: nextId('sys'), kind: 'system', text: `思考强度已切换为 ${next}（已保存为全局默认）` });
       }
+    });
+    const offPaste = events.subscribePaste((text, forwardToInput) => {
+      const ctx = liveRef.current;
+      // Never forward paste bytes during an ApprovalPrompt (could accidentally trigger y/n/a).
+      if (ctx.pendingApproval) return;
+      if (ctx.textModalOpen) {
+        forwardToInput(text.replace(/\r?\n/g, ''));
+        return;
+      }
+      if (ctx.busy) return;
+      if (!text.includes('\n') && text.length <= 120) {
+        setInput(prev => prev + text);
+        setInputKey(k => k + 1);
+        return;
+      }
+      const token = makePasteToken(++pasteSeq.current, text);
+      pastedMap.current.set(token, text);
+      setInput(prev => prev + token);
+      setInputKey(k => k + 1);
     });
     return () => {
       offMouse();
       offShortcut();
+      offPaste();
     };
   }, [events, session]);
 
@@ -468,29 +604,46 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
       }
     }
 
-    if (!value.trim()) return;
+    const expanded = expandPastedTokens(value, pastedMap.current);
+    if (!expanded.trim()) return;
     submitting.current = true;
+    pastedMap.current.clear();
     replaceInput('');
     setMenuDismissed(false);
     setMenuIndex(0);
 
-    const parsed = parseInput(value);
+    const parsed = parseInput(expanded);
     const isLongCommand = !('prompt' in parsed) && parsed.command === '/compact';
     if (isLongCommand) setActivity('│ ≋ L3 正在手动压缩上下文…');
     try {
       if ('prompt' in parsed) {
-        appendItem({ id: nextId('user'), kind: 'user', text: '› ' + stripVTControlCharacters(parsed.prompt) });
+        const displayPrompt = stripVTControlCharacters(parsed.prompt);
+        appendItems({ id: nextId('user'), kind: 'user', text: '› ' + displayPrompt });
+        const startedAt = Date.now();
+        turnStartedAtRef.current = startedAt;
+        turnToolCountRef.current = 0;
         const result = await runtime.turn(parsed.prompt);
         if ('answer' in result) {
-          appendItem({ id: nextId('asst'), kind: 'assistant', text: stream.finish(result.answer) });
+          clearDeltaTimer();
+          stream.reset();
+          setDraft('');
+          const answerItems = splitAssistantContent(result.answer, nextId('asst'));
+          const doneLine: TranscriptItem = {
+            id: nextId('done'),
+            kind: 'system',
+            text: formatTurnCompleteLine(Date.now() - turnStartedAtRef.current, turnToolCountRef.current),
+          };
+          appendItems(...answerItems, doneLine);
         }
         return;
       }
 
       const result = await session.execute(parsed);
       if (typeof result === 'string') {
-        appendItem({ id: nextId('user'), kind: 'user', text: '› ' + maskSensitiveCommandEcho(value) });
-        appendItem({ id: nextId('sys'), kind: 'system', text: result });
+        appendItems(
+          { id: nextId('user'), kind: 'user', text: '› ' + maskSensitiveCommandEcho(expanded) },
+          { id: nextId('sys'), kind: 'system', text: result },
+        );
       } else if ('exit' in result) {
         exit();
       } else if ('clear' in result) {
@@ -499,7 +652,7 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
       } else if ('panel' in result) {
         setActivePanel(result.panel);
       } else {
-        resetTurn();
+        resetTurn(true);
         setResumed(result.resumed);
         const { globalSummary, recentMessages } = session.runtime.state;
         setItems(historyToTranscript(globalSummary, recentMessages, nextId('hist')));
@@ -513,7 +666,7 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
 
   function closePanel(notice?: string) {
     setActivePanel(undefined);
-    if (notice) appendItem({ id: nextId('sys'), kind: 'system', text: notice });
+    if (notice) appendItems({ id: nextId('sys'), kind: 'system', text: notice });
   }
 
   const themeCtx: ThemeContext = { theme, colorLevel };
@@ -537,7 +690,7 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
   const headerLeftStr = truncateLine(headerLeft, Math.max(10, headerAvail - stringWidth(headerRightStr) - 2));
 
   const footerLeft = `${theme.icons.footer} ${theme.label} · 审批 ${approvalLevel} · 水位 ${Math.round(watermark.ratio * 100)}%${tool ? ' · ' + tool : ''}`;
-  const footerRight = `/ 命令 · Ctrl+T 思考 · Ctrl+O 折叠 · Ctrl+B 侧栏 · Ctrl+C ${activity || pending ? '中断' : '退出'}`;
+  const footerRight = `/ 命令 · Ctrl+T 思考 · Ctrl+O 思考块 · Ctrl+E 工具/代码 · Ctrl+C ${activity || pending ? '中断' : '退出'}`;
 
   return <Box flexDirection="column" width={columns} height={rows}>
     <Box borderStyle="round" borderColor={border} paddingX={1} justifyContent="space-between" height={headerHeight}>
@@ -556,6 +709,12 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
           const key = `${viewport.startIndex + index}`;
           if (line.kind === 'thinking') {
             return <Text key={key} color={thinkingColor} bold={line.isThinkingHeader}>{line.text}</Text>;
+          }
+          if (line.kind === 'tool-group') {
+            return <Text key={key} color={line.isCollapsibleHeader ? primary : muted} bold={line.isCollapsibleHeader}>{line.text}</Text>;
+          }
+          if (line.kind === 'code-block') {
+            return <Text key={key} color={line.isCollapsibleHeader ? accent : textColor} bold={line.isCollapsibleHeader}>{line.text}</Text>;
           }
           if (line.kind === 'user') {
             return <Text key={key} color={userColor} bold>{line.text}</Text>;
@@ -583,12 +742,13 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
             </Text>
             <Text color={muted}>{truncateLine(`消息 ${state.recentMessages.length} 条 · 窗口 ${Math.round(runtime.policy.windowTokens / 1000)}K`, sidebarWidth - 4)}</Text>
           </>}
-          {middleOuterHeight >= 18 && <>
+          {middleOuterHeight >= 19 && <>
             <Text color={muted}>{'─'.repeat(Math.max(4, sidebarWidth - 4))}</Text>
             <Text color={borderAccent} bold>{theme.icons.hint} 快捷键</Text>
             <Text color={muted}>/       命令菜单</Text>
             <Text color={muted}>Ctrl+T  切换思考强度</Text>
             <Text color={muted}>Ctrl+O  展开/收起思考</Text>
+            <Text color={muted}>Ctrl+E  展开/收起工具</Text>
             <Text color={muted}>Ctrl+B  开关信息栏</Text>
             <Text color={muted}>PgUp/Dn 滚屏浏览</Text>
           </>}
@@ -662,7 +822,7 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
           value={input}
           onChange={handleInputChange}
           onSubmit={submit}
-          placeholder="输入问题或 / 调出命令菜单"
+          placeholder="输入问题或粘贴多行文本，输入 / 调出命令菜单"
         />
       </Box>
     )}
@@ -678,6 +838,7 @@ export async function startTui(options: TuiOptions) {
   const restoreScreen = enterAlternateScreen(process.stdout);
   const mouseListeners = new Set<(event: MouseEvent) => void>();
   const shortcutListeners = new Set<(shortcut: GlobalShortcut) => void>();
+  const pasteListeners = new Set<(text: string, forwardToInput: (raw: string) => void) => void>();
   const events: InputEvents = {
     subscribeMouse(listener) {
       mouseListeners.add(listener);
@@ -687,11 +848,16 @@ export async function startTui(options: TuiOptions) {
       shortcutListeners.add(listener);
       return () => shortcutListeners.delete(listener);
     },
+    subscribePaste(listener) {
+      pasteListeners.add(listener);
+      return () => pasteListeners.delete(listener);
+    },
   };
   const { stdin, cleanup } = createFilteredStdin(
     process.stdin,
     event => { for (const fn of mouseListeners) fn(event); },
     shortcut => { for (const fn of shortcutListeners) fn(shortcut); },
+    (text, forward) => { for (const fn of pasteListeners) fn(text, forward); },
   );
 
   try {
