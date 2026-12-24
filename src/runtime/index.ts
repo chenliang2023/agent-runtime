@@ -216,7 +216,7 @@ export class Runtime {
   }
 
   private async refreshAnchors() {
-    const anchors = await readAnchors(this.options.workspace);
+    const anchors = await readAnchors(this.options.workspace, this.state.sessionId);
     for (const key of Object.keys(this.state.anchors)) {
       if (!(key in anchors)) this.log.append({ type: 'anchor', key, value: '' });
     }
@@ -525,7 +525,12 @@ export class Runtime {
       if (schema?.kind === 'mutating') {
         this.state.checkpoints.push({ turn, toolName: call.name, args: structuredClone(prepared.args) });
       }
-      result = await prepared.execute({ requestId, signal, timeoutMs: this.policy.toolTimeoutMs });
+      result = await prepared.execute({
+        requestId,
+        sessionId: this.state.sessionId,
+        signal,
+        timeoutMs: this.policy.toolTimeoutMs,
+      });
     }
     const budget = schema?.outputBudget ?? this.policy.defaultOutputBudget;
     const output = result.ok ? result.content : result.error.message;

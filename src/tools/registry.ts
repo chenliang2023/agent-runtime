@@ -9,6 +9,7 @@ export function failure(code: string, message: string, details: Partial<Omit<Too
 
 export interface ToolExecutionContext {
   requestId: string;
+  sessionId?: string;
   signal?: AbortSignal;
 }
 
@@ -49,12 +50,12 @@ export class ToolRegistry {
     invoke: (context: ToolExecutionContext) => ToolResult | Promise<ToolResult>,
     options: ExecutionOptions = {},
   ): Promise<ToolResult> {
-    const { requestId = randomUUID(), timeoutMs } = options;
+    const { requestId = randomUUID(), sessionId, timeoutMs } = options;
     const timeout = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => timeout.abort(), timeoutMs);
     try {
-      return await abortable(signal, () => invoke({ requestId, signal }));
+      return await abortable(signal, () => invoke({ requestId, sessionId, signal }));
     } catch (error) {
       if (timeout.signal.aborted) {
         return failure('timeout', '工具执行超时（' + timeoutMs + ' ms）', { retryable: schema.kind === 'readonly' });

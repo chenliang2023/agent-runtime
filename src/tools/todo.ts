@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ToolResult } from '../domain.js';
-import { failure } from './registry.js';
+import { validateSessionId } from '../store/session.js';
+import { failure, type ToolExecutionContext } from './registry.js';
 
 interface Item { id: string; text: string; done: boolean }
 
@@ -12,9 +13,17 @@ type Action =
   | { action: 'update'; id: string; text: string }
   | { action: 'complete' | 'remove'; id: string };
 
-export function todo(workspace: string, args: Action): ToolResult {
-  const directory = join(workspace, '.agent', 'anchors');
-  const path = join(directory, 'todo.json');
+export function todoPath(workspace: string, sessionId?: string): string {
+  if (sessionId) {
+    validateSessionId(sessionId);
+    return join(workspace, '.agent', 'anchors', 'sessions', sessionId, 'todo.json');
+  }
+  return join(workspace, '.agent', 'anchors', 'todo.json');
+}
+
+export function todo(workspace: string, args: Action, context?: ToolExecutionContext): ToolResult {
+  const path = todoPath(workspace, context?.sessionId);
+  const directory = dirname(path);
   const items: Item[] = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : [];
   if (args.action === 'add') {
     items.push({ id: randomUUID(), text: args.text, done: false });

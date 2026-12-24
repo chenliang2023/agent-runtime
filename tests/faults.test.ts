@@ -366,7 +366,7 @@ test('a dangling approval in a crashed Session is interrupted on Replay, with no
   expect(await recovered.turn('next')).toHaveProperty('answer');
   expect(Runtime.resume({ ...settings, sessionId: id }).state.toolHistory).toEqual(recovered.state.toolHistory);
   expect(prompts).toBe(0);
-  await expect(readFile(join(workspace, '.agent/anchors/todo.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(join(workspace, '.agent/anchors/sessions', id, 'todo.json'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 test('Replay uses the last compaction boundary and baseSummary and continues the original Turn numbering', async () => {
