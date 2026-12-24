@@ -1,4 +1,4 @@
-import type { ToolError, ToolSchema } from '../domain.js';
+import type { ThinkingLevel, ToolError, ToolSchema } from '../domain.js';
 
 export interface ToolCall {
   id: string;
@@ -28,6 +28,8 @@ export interface ModelClient {
     messages: Message[];
     tools: ToolSchema[];
     signal?: AbortSignal;
+    thinking?: ThinkingLevel;
     onDelta: (delta: string) => void;
+    onThinking?: (delta: string) => void;
   }): Promise<Decision>;
 }

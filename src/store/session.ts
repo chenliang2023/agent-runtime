@@ -88,6 +88,10 @@ class SessionLog {
     return this.title ?? '新会话';
   }
 
+  get nextSeq() {
+    return this.seq + 1;
+  }
+
   rename(value: string) {
     const name = cleanName(value);
     if (!name) throw new Error('会话名称不能为空');

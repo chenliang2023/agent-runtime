@@ -23,6 +23,12 @@ export const approvalLevels = ['read-only', 'ask', 'auto-edit', 'full-auto'] as 
 export type ApprovalLevel = typeof approvalLevels[number];
 export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
 
+export const thinkingLevels = ['auto', 'off', 'low', 'medium', 'high', 'xhigh'] as const;
+export type ThinkingLevel = typeof thinkingLevels[number];
+
+export const themeNames = ['christmas', 'classic'] as const;
+export type ThemeName = typeof themeNames[number];
+
 export interface AttemptRef {
   turn: number;
   attemptId: string;

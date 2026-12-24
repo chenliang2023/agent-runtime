@@ -3,13 +3,15 @@ import { stripVTControlCharacters } from 'node:util';
 import { Chalk } from 'chalk';
 import stringWidth from 'string-width';
 import type { Watermark } from '../config.js';
-import type { ApprovalLevel } from '../domain.js';
+import type { ApprovalLevel, ThemeName, ThinkingLevel, ToolSchema } from '../domain.js';
 import type { Message } from '../model/index.js';
 import type { RuntimeEvent } from '../runtime/index.js';
 import type { SessionState } from '../store/session.js';
 import type { TraceRecord } from '../store/trace.js';
+import type { ResolvedModelTarget } from '../user-config.js';
 import { sessionLabel } from './listings.js';
 import { renderMarkdown } from './markdown.js';
+import { getTheme } from './theme.js';
 
 export const approvalLabels = {
   allow_once: '允许一次', allow_session: '本次会话总是允许', deny: '拒绝',
@@ -59,6 +61,7 @@ function presentEvent(event: DisplayEvent): { text: string; marker?: string } {
     }
     case 'turn.end': return { marker: failure, text: event.error ? '错误：' + event.error : '' };
     case 'model.retry': return { text: '正在重试模型请求' };
+    case 'model.thinking': return { text: event.delta };
     case 'model.delta': return { text: event.delta };
     case 'turn.start': return { text: '正在请求模型' };
   }
@@ -143,4 +146,84 @@ export function formatHistory(globalSummary: string, messages: Message[]): strin
     if (message.role === 'assistant' && message.content) lines.push(renderMarkdown(message.content));
   }
   return lines;
+}
+
+export function formatWatermarkBar(watermark: Watermark, width = 10): string {
+  const clamped = Math.max(0, Math.min(1, watermark.ratio));
+  const filled = Math.round(clamped * width);
+  const bar = '█'.repeat(filled) + '░'.repeat(Math.max(0, width - filled));
+  const { label } = watermarks[watermark.level];
+  return `[${bar}] ${Math.round(watermark.ratio * 100)}% ${label}`;
+}
+
+export function formatToolsList(tools: ToolSchema[]): string {
+  if (!tools.length) return '当前未注册任何工具';
+  const riskLabels: Record<ToolSchema['risk'], string> = {
+    read: 'read (只读)',
+    write: 'write (写入)',
+    exec: 'exec (执行)',
+  };
+  return tools.map((tool, index) => {
+    const kindLabel = tool.kind === 'readonly' ? '只读' : '变更';
+    return `${index + 1}. ${tool.name} · 风险 ${riskLabels[tool.risk]} · ${kindLabel}\n   ${stripVTControlCharacters(tool.description)}`;
+  }).join('\n');
+}
+
+export interface StatusReportInfo {
+  session: Pick<SessionState, 'name' | 'sessionId' | 'recentMessages' | 'globalSummary'>;
+  target: ResolvedModelTarget;
+  thinking: ThinkingLevel;
+  theme: ThemeName;
+  approval: ApprovalLevel;
+  watermark: Watermark;
+  windowTokens: number;
+  outputReserveTokens: number;
+  workspace: string;
+}
+
+export function formatStatusReport(info: StatusReportInfo): string {
+  const available = info.windowTokens - info.outputReserveTokens;
+  const used = Math.round(info.watermark.ratio * available);
+  const themeLabel = `${getTheme(info.theme).label} (${info.theme})`;
+  const sourceLabel = info.target.source === 'endpoint'
+    ? `用户全局端点 (${info.target.configDir})`
+    : `环境变量回退 (${info.target.configDir})`;
+  const lines = [
+    '当前运行状态：',
+    `  会话：${sessionLabel(info.session)} · ${info.session.recentMessages.length} 条消息`,
+    `  工作区：${stripVTControlCharacters(info.workspace)}`,
+    `  端点：${stripVTControlCharacters(info.target.endpointName)} (${stripVTControlCharacters(info.target.baseURL)})`,
+    `  API Key：${info.target.maskedKey}`,
+    `  模型：${stripVTControlCharacters(info.target.model)}`,
+    `  思考强度：${info.thinking}（参数透传：${info.target.sendReasoningEffort ? '开' : '关'}）`,
+    `  主题：${themeLabel}`,
+    `  审批级别：${info.approval}`,
+    `  上下文水位：${formatWatermarkBar(info.watermark)}（约 ${used} / ${available} tokens，窗口 ${info.windowTokens}）`,
+    `  配置来源：${sourceLabel}`,
+  ];
+  return lines.join('\n');
+}
+
+export interface ThinkingBlockState {
+  text: string;
+  expanded: boolean;
+  active: boolean;
+  durationMs?: number;
+}
+
+export function formatThinkingBlock({ text, expanded, active, durationMs }: ThinkingBlockState): string[] {
+  const clean = stripVTControlCharacters(text).trimEnd();
+  const charCount = Array.from(clean).length;
+  const elapsed = durationMs !== undefined ? `${(durationMs / 1000).toFixed(1)}s` : '';
+  const status = active ? '思考中…' : '思考过程';
+  const meta = [charCount + ' 字', elapsed].filter(Boolean).join(' · ');
+  if (!expanded) {
+    return [`▸ 💭 ${status}${meta ? ` (${meta})` : ''} · 点击或 Ctrl+O 展开`];
+  }
+  const body = clean ? clean.split(/\r?\n/).map(line => '│ ' + line) : ['│ (等待思考流…)'];
+  return [
+    `▾ 💭 ${status}${meta ? ` (${meta})` : ''} · 点击或 Ctrl+O 收起`,
+    ...body,
+    '└────────────────────────',
+  ];
 }
