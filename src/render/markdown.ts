@@ -52,6 +52,8 @@ const markdown = new Marked({
       }).join('\n') + '\n\n';
     },
     code({ text, lang }) {
+      // Avoid multi-second synchronous regex highlighting freezes on huge code blocks.
+      if (text.length > 8_000) return text + '\n\n';
       const { highlight, supportsLanguage } = highlighter ??= createRequire(import.meta.url)('cli-highlight');
       const language = lang?.split(/\s/)[0];
       if (language && !supportsLanguage(language)) return text + '\n\n';

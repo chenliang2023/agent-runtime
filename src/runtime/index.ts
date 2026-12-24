@@ -53,7 +53,7 @@ export interface RuntimeOptions {
   onEvent: (event: RuntimeEvent) => void;
 }
 
-const system = '使用工具完成任务。算术题必须调用 calculator 并根据结果回答。用用户的语言回复，公式用 $ 或 $$ 包裹。';
+const system = '使用工具完成任务。需要创建、修改或查看项目文件（如 HTML、脚本、文档）时，优先调用 write_file、edit_file、read_file、list_dir、shell 直接在工作区操作并落盘，完成后简明告知文件路径与结果，不要只在聊天里粘贴整份大文件。算术题必须调用 calculator 并根据结果回答。用用户的语言回复，公式用 $ 或 $$ 包裹。';
 
 const resumedSession = Symbol('resumedSession');
 

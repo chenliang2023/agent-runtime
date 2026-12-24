@@ -23,7 +23,11 @@ const observe = `
 function run(cwd: string, ...args: string[]) {
   return execFileSync(process.execPath, [
     '--import', import.meta.resolve('tsx'), '--import', 'data:text/javascript,' + encodeURIComponent(observe), ...args,
-  ], { cwd, encoding: 'utf8', env: { ...process.env, DEEPSEEK_API_KEY: '' } });
+  ], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, DEEPSEEK_API_KEY: '', AGENT_RUNTIME_HOME: join(tmpdir(), 'agent-lazy-isolated-home') },
+  });
 }
 
 test('agent help requires a Session ID for trace and resume', () => {
