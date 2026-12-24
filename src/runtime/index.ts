@@ -532,7 +532,9 @@ export class Runtime {
     if (!signal.aborted && output.length > budget) {
       const { content, spillPath } = await spillOutput({
         workspace, sessionId: this.state.sessionId, attemptId, output, budget,
-        range: call.name === 'read_docs' ? await readSpillRange(workspace, call.arguments, result) : undefined,
+        range: call.name === 'read_docs' || call.name === 'read_file'
+          ? await readSpillRange(workspace, call.arguments, result)
+          : undefined,
       });
       if (result.ok) {
         result = { ...result, content, spillPath };

@@ -13,8 +13,13 @@ function terminateProcessTree(pid: number | undefined, child: ReturnType<typeof 
   if (process.platform === 'win32') {
     const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
     killer.on('error', () => { child.kill(); });
+    child.kill();
   } else {
-    child.kill('SIGTERM');
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      child.kill('SIGTERM');
+    }
   }
 }
 
@@ -31,6 +36,7 @@ export async function runShell(
     const child = spawn(command, {
       cwd,
       shell: true,
+      detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });

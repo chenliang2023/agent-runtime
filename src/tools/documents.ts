@@ -12,8 +12,9 @@ interface DocQuery {
 const docExtension = /\.(md|mdx|txt|rst|adoc|markdown)$/i;
 
 // Keep the source range available to L1 without serializing it into tool replies.
-const source = Symbol('source');
-type DocResult = ToolResult & { [source]?: { path: string; logical: string; startLine: number; totalLines: number } };
+export const spillSourceSymbol = Symbol('source');
+export type SpillSource = { path: string; logical: string; startLine: number; totalLines: number };
+type DocResult = ToolResult & { [spillSourceSymbol]?: SpillSource };
 
 function inside(root: string, path: string) {
   const local = relative(root, path);
@@ -29,7 +30,7 @@ export async function readSpillRange(workspace: string, raw: string, result: Doc
   const directory = join(root, '.agent', 'spill');
   const spill = await realpath(directory).catch(() => directory);
   if (result.ok) {
-    const file = result[source];
+    const file = result[spillSourceSymbol];
     return file && (inside(directory, file.logical) || inside(spill, file.path)) ? file : undefined;
   }
   // Validation can fail before readDocs runs, or the requested file can be missing.
@@ -90,6 +91,6 @@ export async function readDocs(workspace: string, query: DocQuery): Promise<DocR
   }
   return {
     ok: true, summary: relative(root, path), content: lines.slice(startLine - 1, endLine).join('\n'),
-    [source]: { path, logical: resolved, startLine, totalLines: lines.length },
+    [spillSourceSymbol]: { path, logical: resolved, startLine, totalLines: lines.length },
   };
 }

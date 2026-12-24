@@ -5,6 +5,7 @@ import { formatThinkingBlock } from '../render/events.js';
 import { renderMarkdown } from '../render/markdown.js';
 
 export interface ToolGroupEntry {
+  attemptId?: string;
   text: string;
   toolName?: string;
   status?: 'running' | 'success' | 'failed' | 'interrupted' | 'circuit_open';
@@ -100,7 +101,7 @@ export function formatToolGroup(item: Extract<TranscriptItem, { kind: 'tool-grou
 
   if (!item.expanded) {
     if (item.active && last?.toolName) {
-      return [`▸ 🔧 工具执行中 (${attempts.length} 次 · ${last.toolName}) · 点击或 Ctrl+E 展开`];
+      return [`▸ 🔧 工具尝试中 (${attempts.length} 次 · ${last.toolName}) · 点击或 Ctrl+E 展开`];
     }
     if (completed.length === 1 && completed[0]) {
       const only = completed[0];
@@ -117,7 +118,7 @@ export function formatToolGroup(item: Extract<TranscriptItem, { kind: 'tool-grou
   }
 
   return [
-    `▾ 🔧 工具调用详情 (共 ${item.entries.length} 条) · 点击或 Ctrl+E 收起`,
+    `▾ 🔧 工具尝试详情 (共 ${item.entries.length} 条) · 点击或 Ctrl+E 收起`,
     ...item.entries.map(entry => entry.text),
     '└────────────────────────',
   ];
@@ -209,54 +210,73 @@ export function splitAssistantContent(
   return items;
 }
 
+export type CollapsibleKind = 'thinking' | 'tool-group' | 'code-block';
+
+function isCollapsible(item: TranscriptItem): item is Extract<TranscriptItem, { kind: CollapsibleKind }> {
+  return item.kind === 'thinking' || item.kind === 'tool-group' || item.kind === 'code-block';
+}
+
+function renderCollapsibleLines(item: Extract<TranscriptItem, { kind: CollapsibleKind }>): string[] {
+  if (item.kind === 'thinking') {
+    return formatThinkingBlock({
+      text: item.text,
+      expanded: item.expanded,
+      active: item.active,
+      durationMs: item.durationMs,
+    });
+  }
+  return item.kind === 'tool-group' ? formatToolGroup(item) : formatCodeBlockCard(item);
+}
+
+/**
+ * Toggles a specific collapsible item by ID, or toggles all matching collapsible items
+ * from the most recent turn when triggered by a keyboard shortcut (Ctrl+O / Ctrl+E).
+ */
+export function toggleCollapsibleItems(
+  items: TranscriptItem[],
+  id?: string,
+  preferredKinds?: ReadonlyArray<CollapsibleKind>,
+): TranscriptItem[] {
+  if (id) {
+    return items.map(item => (item.id === id && isCollapsible(item) ? { ...item, expanded: !item.expanded } : item));
+  }
+  const lastUserIdx = items.findLastIndex(item => item.kind === 'user');
+  const turnStart = lastUserIdx >= 0 ? lastUserIdx : 0;
+  const matchKind = (item: TranscriptItem): item is Extract<TranscriptItem, { kind: CollapsibleKind }> =>
+    isCollapsible(item) && (!preferredKinds || preferredKinds.includes(item.kind));
+
+  const inLatestTurn = items.slice(turnStart).filter(matchKind);
+  const targets = inLatestTurn.length
+    ? inLatestTurn
+    : (() => {
+      const last = [...items].reverse().find(matchKind) ?? [...items].reverse().find(isCollapsible);
+      return last ? [last] : [];
+    })();
+  if (!targets.length) return items;
+  const targetIds = new Set(targets.map(t => t.id));
+  const nextExpanded = targets.some(t => !t.expanded);
+  return items.map(item => (targetIds.has(item.id) && isCollapsible(item) ? { ...item, expanded: nextExpanded } : item));
+}
+
+export function formatTurnCompleteLine(elapsedMs: number, toolCount: number): string {
+  const seconds = (Math.max(0, elapsedMs) / 1000).toFixed(1);
+  return `✓ 回合完成 · 耗时 ${seconds}s${toolCount ? ` · 工具 ${toolCount} 次` : ''}`;
+}
+
 export function buildViewportLines(items: TranscriptItem[], innerWidth: number): ViewportLine[] {
   const lines: ViewportLine[] = [];
   const width = Math.max(12, innerWidth);
   for (const item of items) {
-    if (item.kind === 'thinking') {
-      const rendered = formatThinkingBlock({
-        text: item.text,
-        expanded: item.expanded,
-        active: item.active,
-        durationMs: item.durationMs,
-      });
+    if (isCollapsible(item)) {
+      const rendered = renderCollapsibleLines(item);
       rendered.forEach((rawLine, idx) => {
         for (const wrapped of wrapTerminalLine(rawLine, width)) {
           lines.push({
             text: wrapped,
-            kind: 'thinking',
-            thinkingId: item.id,
-            collapsibleId: item.id,
-            isThinkingHeader: idx === 0,
-            isCollapsibleHeader: idx === 0,
-          });
-        }
-      });
-      continue;
-    }
-    if (item.kind === 'tool-group') {
-      const rendered = formatToolGroup(item);
-      rendered.forEach((rawLine, idx) => {
-        for (const wrapped of wrapTerminalLine(rawLine, width)) {
-          lines.push({
-            text: wrapped,
-            kind: 'tool-group',
+            kind: item.kind,
             collapsibleId: item.id,
             isCollapsibleHeader: idx === 0,
-          });
-        }
-      });
-      continue;
-    }
-    if (item.kind === 'code-block') {
-      const rendered = formatCodeBlockCard(item);
-      rendered.forEach((rawLine, idx) => {
-        for (const wrapped of wrapTerminalLine(rawLine, width)) {
-          lines.push({
-            text: wrapped,
-            kind: 'code-block',
-            collapsibleId: item.id,
-            isCollapsibleHeader: idx === 0,
+            ...(item.kind === 'thinking' ? { thinkingId: item.id, isThinkingHeader: idx === 0 } : {}),
           });
         }
       });

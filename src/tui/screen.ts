@@ -55,7 +55,7 @@ export function parseSgrMouse(button: number, col: number, row: number, action: 
  * Returns the length of any trailing incomplete escape prefix for SGR mouse or bracketed paste.
  * Never buffers a bare single `\x1b` so pressing Esc stays instantaneous.
  */
-function incompleteEscapeLength(tail: string, inPaste: boolean): number {
+function incompleteEscapeLength(tail: string, inPaste: boolean, holdBareEsc = false): number {
   if (inPaste) {
     for (let len = Math.min(tail.length, PASTE_END.length - 1); len >= 1; len--) {
       if (PASTE_END.startsWith(tail.slice(-len))) return len;
@@ -64,25 +64,23 @@ function incompleteEscapeLength(tail: string, inPaste: boolean): number {
   }
   const sgr = /\x1b\[<[\d;]*$/.exec(tail);
   if (sgr) return sgr[0].length;
-  for (let len = Math.min(tail.length, PASTE_START.length - 1); len >= 2; len--) {
+  const minLen = holdBareEsc ? 1 : 2;
+  for (let len = Math.min(tail.length, PASTE_START.length - 1); len >= minLen; len--) {
     if (PASTE_START.startsWith(tail.slice(-len))) return len;
   }
   return 0;
 }
 
-/**
- * Splits incoming terminal stdin chunks into regular keystroke data, SGR mouse events,
- * intercepted global Ctrl shortcuts (Ctrl+B/E/O/T), and Bracketed Paste blocks
- * (`\x1b[200~ ... \x1b[201~`), preserving multi-line pastes without premature Enter submits.
- */
 export function createMouseChunkSplitter(
   onMouse: (event: MouseEvent) => void,
   onShortcut?: (shortcut: GlobalShortcut) => void,
   onPaste?: (text: string) => void,
+  options?: { holdBareEsc?: boolean },
 ) {
   let pending = '';
   let inPaste = false;
   let pasteBuffer = '';
+  const holdBareEsc = options?.holdBareEsc ?? false;
 
   function stripShortcuts(segment: string): string {
     if (!onShortcut) return segment;
@@ -146,7 +144,7 @@ export function createMouseChunkSplitter(
           continue;
         }
 
-        const hold = incompleteEscapeLength(data, false);
+        const hold = incompleteEscapeLength(data, false, holdBareEsc);
         const ready = hold ? data.slice(0, -hold) : data;
         pending = hold ? data.slice(-hold) : '';
         passthrough += processNormalSegment(ready);
@@ -154,6 +152,9 @@ export function createMouseChunkSplitter(
       }
 
       return passthrough;
+    },
+    hasPending(): boolean {
+      return !inPaste && pending.length > 0;
     },
     flush(): string {
       const rest = pending;
@@ -187,14 +188,32 @@ export function createFilteredStdin(
     onMouse,
     onShortcut,
     onPaste ? text => onPaste(text, forwardToInput) : undefined,
+    { holdBareEsc: true },
   );
+  let escTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearEscTimer = () => {
+    if (escTimer) {
+      clearTimeout(escTimer);
+      escTimer = undefined;
+    }
+  };
 
   const onData = (chunk: Buffer | string) => {
+    clearEscTimer();
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     const clean = splitter.push(text);
     if (clean) proxy.write(clean);
+    if (splitter.hasPending()) {
+      escTimer = setTimeout(() => {
+        escTimer = undefined;
+        const rest = splitter.flush();
+        if (rest) proxy.write(rest);
+      }, 10);
+    }
   };
   const onEnd = () => {
+    clearEscTimer();
     const rest = splitter.flush();
     if (rest) proxy.write(rest);
     proxy.end();
@@ -222,6 +241,7 @@ export function createFilteredStdin(
   return {
     stdin: wrapped,
     cleanup() {
+      clearEscTimer();
       source.off('data', onData);
       source.off('end', onEnd);
       proxy.destroy();

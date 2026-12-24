@@ -12,16 +12,18 @@ import {
   expandPastedTokens,
   formatCodeBlockCard,
   formatToolGroup,
+  formatTurnCompleteLine,
   hitTestCollapsible,
   makePasteToken,
   sliceViewport,
   splitAssistantContent,
+  toggleCollapsibleItems,
   type TranscriptItem,
 } from '../src/tui/viewport.js';
 
 async function tempWorkspace() {
   const parent = await mkdtemp(join(tmpdir(), 'agent-t09-'));
-  onTestFinished(() => rm(parent, { recursive: true, force: true }));
+  onTestFinished(() => rm(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const root = join(parent, 'workspace');
   await mkdir(root);
   return { parent, root };
@@ -48,7 +50,7 @@ test('list_dir, write_file, read_file, and edit_file work inside workspace and b
   expect(await tools.execute('read_file', { path: 'demo/pelican.html', startLine: 2, endLine: 3 }))
     .toMatchObject({ ok: true, content: '<html>\n<body>pelican</body>' });
   expect(await tools.execute('read_file', { path: 'demo/pelican.html', startLine: 1, endLine: 99 }))
-    .toMatchObject({ ok: false, error: { code: 'invalid_range', validRange: '1–5' } });
+    .toMatchObject({ ok: false, error: { code: 'out_of_bounds', validRange: '1–5' } });
 
   // Edit file uniquely and reject ambiguous matches unless replaceAll is set.
   const edited = await tools.execute('edit_file', {
@@ -83,6 +85,52 @@ test('shell executes commands in workspace, reports failures, and honors approva
 
   const fail = await tools.execute('shell', { command: 'node -e "process.exit(3)"' });
   expect(fail).toMatchObject({ ok: false, error: { code: 'command_failed' } });
+
+  // Timeout and AbortSignal both terminate long-running commands cleanly.
+  const timedOut = await tools.execute('shell', { command: 'node -e "setTimeout(() => {}, 5000)"' }, { timeoutMs: 120 });
+  expect(timedOut).toMatchObject({ ok: false, error: { code: 'timeout' } });
+
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), 80);
+  const aborted = await tools.execute('shell', { command: 'node -e "setTimeout(() => {}, 5000)"' }, { signal: abort.signal });
+  expect(aborted).toMatchObject({ ok: false, error: { code: 'interrupted' } });
+
+  // Oversized shell output triggers L1 spill, and read_file on that spill file does not create nested spills (ADR-0013).
+  const spillEvents: string[] = [];
+  let step = 0;
+  let spilledPath = '';
+  const spillRuntime = new Runtime({
+    workspace: root,
+    tools,
+    policy: { approvalLevel: 'full-auto', defaultOutputBudget: 200 },
+    onEvent: event => {
+      if (event.type === 'spill') {
+        spillEvents.push(event.toolName);
+        spilledPath = event.spillPath;
+      }
+    },
+    model: {
+      async decide() {
+        step++;
+        if (step === 1) {
+          return {
+            content: '',
+            toolCalls: [{ id: 's1', name: 'shell', arguments: JSON.stringify({ command: 'node -e "console.log(\'x\'.repeat(1200))"' }) }],
+          };
+        }
+        if (step === 2) {
+          return {
+            content: '',
+            toolCalls: [{ id: 's2', name: 'read_file', arguments: JSON.stringify({ path: spilledPath }) }],
+          };
+        }
+        return { content: '读取完成' };
+      },
+    },
+  });
+  expect(await spillRuntime.turn('大输出测试')).toEqual({ answer: '读取完成' });
+  expect(spillEvents).toEqual(['shell']);
+  spillRuntime.close();
 
   // Dangerous shell command still requires approval even in full-auto.
   const asked: string[] = [];
@@ -139,6 +187,14 @@ test('Bracketed Paste preserves multiline prompts across chunks and enables/disa
   expect(shortcuts).toEqual(['ctrl-e']);
   // Bare Esc passes through immediately without getting stuck in pending buffer.
   expect(splitter.push('\x1b')).toBe('\x1b');
+
+  // Split right after bare ESC before [200~ when holdBareEsc is enabled (as in createFilteredStdin).
+  const splitPastes: string[] = [];
+  const escSplitter = createMouseChunkSplitter(() => {}, undefined, p => splitPastes.push(p), { holdBareEsc: true });
+  expect(escSplitter.push('pre\x1b')).toBe('pre');
+  expect(escSplitter.hasPending()).toBe(true);
+  expect(escSplitter.push('[200~A\r\nB\x1b[201~post')).toBe('post');
+  expect(splitPastes).toEqual(['A\nB']);
 
   // Paste token expansion restores full multiline content cleanly.
   const token = makePasteToken(1, pastes[0]);
@@ -200,4 +256,15 @@ test('large 40KB HTML code blocks stream fast without freezing and fold by defau
   expect(hitTestCollapsible(sliced.visible, 5, 5)).toBeUndefined();
   expect(hitTestCollapsible(sliced.visible, 6, 5)).toBe('tg1');
   expect(hitTestCollapsible(sliced.visible, 7, 5)).toBe(codeItem.id);
+
+  // Ctrl+E toggles both tool-group and code-block in the latest turn together, and turn completion line formats cleanly.
+  const expandedBoth = toggleCollapsibleItems(items, undefined, ['tool-group', 'code-block']);
+  expect((expandedBoth[1] as Extract<TranscriptItem, { kind: 'tool-group' }>).expanded).toBe(true);
+  expect((expandedBoth[2] as Extract<TranscriptItem, { kind: 'code-block' }>).expanded).toBe(true);
+  const collapsedBoth = toggleCollapsibleItems(expandedBoth, undefined, ['tool-group', 'code-block']);
+  expect((collapsedBoth[1] as Extract<TranscriptItem, { kind: 'tool-group' }>).expanded).toBe(false);
+  expect((collapsedBoth[2] as Extract<TranscriptItem, { kind: 'code-block' }>).expanded).toBe(false);
+
+  expect(formatTurnCompleteLine(2350, 2)).toBe('✓ 回合完成 · 耗时 2.4s · 工具 2 次');
+  expect(formatTurnCompleteLine(800, 0)).toBe('✓ 回合完成 · 耗时 0.8s');
 });

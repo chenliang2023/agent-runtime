@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ToolResult } from '../domain.js';
+import { spillSourceSymbol, type SpillSource } from './documents.js';
 import { failure } from './registry.js';
+
+type FileReadResult = ToolResult & { [spillSourceSymbol]?: SpillSource };
 
 function inside(root: string, target: string) {
   const local = relative(root, target);
@@ -36,7 +39,7 @@ async function resolveSafeExisting(workspace: string, targetPath: string) {
   if (!inside(root, actual)) {
     return { ok: false as const, error: failure('invalid_path', '路径通过符号链接指向工作区之外') };
   }
-  return { ok: true as const, root, actual, rel: toPosixRel(root, actual) };
+  return { ok: true as const, root, resolved, actual, rel: toPosixRel(root, actual) };
 }
 
 async function resolveSafeWrite(workspace: string, targetPath: string) {
@@ -102,7 +105,7 @@ export async function listDir(workspace: string, args: { path?: string }): Promi
 export async function readFileTool(
   workspace: string,
   args: { path: string; startLine?: number; endLine?: number },
-): Promise<ToolResult> {
+): Promise<FileReadResult> {
   const safe = await resolveSafeExisting(workspace, args.path);
   if (!safe.ok) return safe.error;
   const info = await stat(safe.actual);
@@ -115,7 +118,7 @@ export async function readFileTool(
   const endLine = args.endLine ?? lines.length;
   if (startLine > endLine || endLine > lines.length) {
     const validRange = '1–' + lines.length;
-    return failure('invalid_range', '有效行号为 ' + validRange, {
+    return failure('out_of_bounds', '有效行号为 ' + validRange, {
       validRange,
       hint: '请确保 1 ≤ startLine ≤ endLine ≤ ' + lines.length,
     });
@@ -124,6 +127,7 @@ export async function readFileTool(
     ok: true,
     summary: `${safe.rel} (${startLine}–${endLine}/${lines.length} 行)`,
     content: lines.slice(startLine - 1, endLine).join('\n'),
+    [spillSourceSymbol]: { path: safe.actual, logical: safe.resolved, startLine, totalLines: lines.length },
   };
 }
 

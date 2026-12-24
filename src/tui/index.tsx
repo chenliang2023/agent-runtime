@@ -20,12 +20,15 @@ import { completeSlashCommand, filterSlashCommands, type SlashCommandSpec } from
 import {
   buildViewportLines,
   expandPastedTokens,
+  formatTurnCompleteLine,
   historyToTranscript,
   hitTestCollapsible,
   makePasteToken,
   maskSensitiveCommandEcho,
   sliceViewport,
   splitAssistantContent,
+  toggleCollapsibleItems,
+  type CollapsibleKind,
   type ToolGroupEntry,
   type TranscriptItem,
   type ViewportLine,
@@ -189,19 +192,16 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     setScrollFromBottom(0);
   }
 
-  function clearDeltaTimer() {
+  function clearDeltaTimer(clearPending = true) {
     if (deltaTimerRef.current) {
       clearTimeout(deltaTimerRef.current);
       deltaTimerRef.current = undefined;
     }
-    pendingDeltaRef.current = '';
+    if (clearPending) pendingDeltaRef.current = '';
   }
 
   function flushPendingDelta() {
-    if (deltaTimerRef.current) {
-      clearTimeout(deltaTimerRef.current);
-      deltaTimerRef.current = undefined;
-    }
+    clearDeltaTimer(false);
     const chunk = pendingDeltaRef.current;
     if (!chunk) return;
     pendingDeltaRef.current = '';
@@ -229,7 +229,7 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     ));
   }
 
-  function recordToolEntry(entry: ToolGroupEntry, replaceRunningTool?: string) {
+  function recordToolEntry(entry: ToolGroupEntry, finishedAttemptId?: string) {
     const currentId = activeToolGroupId.current;
     if (!currentId) {
       const id = nextId('tools');
@@ -239,14 +239,11 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     }
     setItems(prev => prev.map(item => {
       if (item.id !== currentId || item.kind !== 'tool-group') return item;
-      const entries = [...item.entries];
-      if (replaceRunningTool) {
-        const idx = entries.findLastIndex(e => e.toolName === replaceRunningTool && e.status === 'running');
-        if (idx >= 0) entries[idx] = entry;
-        else entries.push(entry);
-      } else {
-        entries.push(entry);
-      }
+      // Remove the transient running placeholder by attemptId and append completion at the end to preserve order.
+      const entries = finishedAttemptId
+        ? item.entries.filter(e => !(e.attemptId === finishedAttemptId && e.status === 'running'))
+        : [...item.entries];
+      entries.push(entry);
       const stillRunning = entries.some(e => e.status === 'running');
       return { ...item, entries, active: stillRunning };
     }));
@@ -268,6 +265,7 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
   function onEvent(event: RuntimeEvent) {
     switch (event.type) {
       case 'model.thinking': {
+        finalizeActiveToolGroup();
         const currentId = activeThinkingId.current;
         if (!currentId) {
           const id = nextId('think');
@@ -324,6 +322,7 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
         setTool(event.toolName);
         setActivity(formatRail(event));
         recordToolEntry({
+          attemptId: event.attemptId,
           text: formatRail(event),
           toolName: event.toolName,
           status: 'running',
@@ -333,12 +332,13 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
         turnToolCountRef.current += 1;
         setTool(undefined);
         recordToolEntry({
+          attemptId: event.attemptId,
           text: formatRail(event),
           toolName: event.toolName,
           status: event.status,
           durationMs: event.durationMs,
           summary: event.abstractResult,
-        }, event.toolName);
+        }, event.attemptId);
         setActivity(formatRail({ type: 'turn.start', turn: event.turn }));
         break;
       }
@@ -417,26 +417,8 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     setMenuIndex(0);
   }
 
-  function toggleCollapsible(id?: string, preferredKinds?: ReadonlyArray<'thinking' | 'tool-group' | 'code-block'>) {
-    setItems(prev => {
-      let targetId = id;
-      if (!targetId && preferredKinds) {
-        targetId = [...prev].reverse().find(item =>
-          (preferredKinds as readonly string[]).includes(item.kind),
-        )?.id;
-      }
-      if (!targetId) {
-        targetId = [...prev].reverse().find(item =>
-          item.kind === 'thinking' || item.kind === 'tool-group' || item.kind === 'code-block',
-        )?.id;
-      }
-      if (!targetId) return prev;
-      return prev.map(item =>
-        item.id === targetId && (item.kind === 'thinking' || item.kind === 'tool-group' || item.kind === 'code-block')
-          ? { ...item, expanded: !item.expanded }
-          : item,
-      );
-    });
+  function toggleCollapsible(id?: string, preferredKinds?: ReadonlyArray<CollapsibleKind>) {
+    setItems(prev => toggleCollapsibleItems(prev, id, preferredKinds));
   }
 
   // Exact layout math ensuring header + middle + bottom + footer <= rows so Alternate Screen never scrolls.
@@ -484,8 +466,9 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     mainOuterWidth,
     maxScroll: viewport.maxScroll,
     blocked: !!pending || !!activePanel,
+    pendingApproval: !!pending,
+    textModalOpen: activePanel === 'endpoint' || activePanel === 'model',
     busy: !!activity || !!pending || !!activePanel,
-    input,
   });
   liveRef.current = {
     visible: viewport.visible,
@@ -493,8 +476,9 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     mainOuterWidth,
     maxScroll: viewport.maxScroll,
     blocked: !!pending || !!activePanel,
+    pendingApproval: !!pending,
+    textModalOpen: activePanel === 'endpoint' || activePanel === 'model',
     busy: !!activity || !!pending || !!activePanel,
-    input,
   };
 
   useEffect(() => {
@@ -528,19 +512,22 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
     });
     const offPaste = events.subscribePaste((text, forwardToInput) => {
       const ctx = liveRef.current;
-      if (ctx.blocked) {
-        // Inside modals (/endpoint URL/Key or /model custom input), forward single-line text to active TextInput.
+      // Never forward paste bytes during an ApprovalPrompt (could accidentally trigger y/n/a).
+      if (ctx.pendingApproval) return;
+      if (ctx.textModalOpen) {
         forwardToInput(text.replace(/\r?\n/g, ''));
         return;
       }
       if (ctx.busy) return;
       if (!text.includes('\n') && text.length <= 120) {
-        replaceInput(ctx.input + text);
+        setInput(prev => prev + text);
+        setInputKey(k => k + 1);
         return;
       }
       const token = makePasteToken(++pasteSeq.current, text);
       pastedMap.current.set(token, text);
-      replaceInput(ctx.input + token);
+      setInput(prev => prev + token);
+      setInputKey(k => k + 1);
     });
     return () => {
       offMouse();
@@ -640,13 +627,11 @@ function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
           clearDeltaTimer();
           stream.reset();
           setDraft('');
-          const elapsed = ((Date.now() - turnStartedAtRef.current) / 1000).toFixed(1);
-          const toolsUsed = turnToolCountRef.current;
           const answerItems = splitAssistantContent(result.answer, nextId('asst'));
           const doneLine: TranscriptItem = {
             id: nextId('done'),
             kind: 'system',
-            text: `✓ 回合完成 · 耗时 ${elapsed}s${toolsUsed ? ` · 工具 ${toolsUsed} 次` : ''}`,
+            text: formatTurnCompleteLine(Date.now() - turnStartedAtRef.current, turnToolCountRef.current),
           };
           appendItems(...answerItems, doneLine);
         }
