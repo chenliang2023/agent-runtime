@@ -9,13 +9,13 @@ import type { ApprovalDecision, ApprovalRequest, ThemeName } from '../domain.js'
 import { formatEvent, formatRail, formatWatermarkBar } from '../render/events.js';
 import { sessionLabel } from '../render/listings.js';
 import { createMarkdownStreamRenderer } from '../render/stream.js';
-import { detectColorLevel, getTheme, inkColor, type Theme } from '../render/theme.js';
+import { detectColorLevel, getTheme, inkColor, type Theme, type ThemeContext } from '../render/theme.js';
 import type { RuntimeEvent } from '../runtime/index.js';
 import { nextThinkingLevel } from '../user-config.js';
 import { approvalKey, approvalLayout } from './approval.js';
 import { createSessionCommands, parseInput, type PanelName, type SessionOptions } from './commands.js';
 import { EndpointPanel, ModelPanel, ThemePanel, ThinkingPanel } from './panels.js';
-import { createFilteredStdin, enterAlternateScreen, type MouseEvent } from './screen.js';
+import { createFilteredStdin, enterAlternateScreen, type GlobalShortcut, type MouseEvent } from './screen.js';
 import { completeSlashCommand, filterSlashCommands, type SlashCommandSpec } from './slash-menu.js';
 import {
   buildViewportLines,
@@ -34,9 +34,17 @@ interface PendingApproval {
   decide: (choice: ApprovalDecision) => void;
 }
 
-interface MouseRegistrar {
-  subscribe: (listener: (event: MouseEvent) => void) => () => void;
+interface InputEvents {
+  subscribeMouse: (listener: (event: MouseEvent) => void) => () => void;
+  subscribeShortcut: (listener: (shortcut: GlobalShortcut) => void) => () => void;
 }
+
+const PANEL_HEIGHT: Record<PanelName, number> = {
+  endpoint: 10,
+  model: 10,
+  thinking: 10,
+  theme: 6,
+};
 
 function truncateLine(text: string, maxWidth: number): string {
   const width = Math.max(4, maxWidth);
@@ -54,7 +62,7 @@ function truncateLine(text: string, maxWidth: number): string {
 
 function ApprovalPrompt({
   request, decide, columns, theme, colorLevel,
-}: PendingApproval & { columns: number; theme: Theme; colorLevel: 0 | 1 | 2 | 3 }) {
+}: PendingApproval & ThemeContext & { columns: number }) {
   const { options, direction } = approvalLayout(request.dangerous, columns);
   const accent = request.dangerous
     ? inkColor(theme, 'danger', colorLevel)
@@ -79,11 +87,9 @@ function ApprovalPrompt({
 
 function SlashCommandMenu({
   matches, selectedIndex, theme, colorLevel, maxWidth,
-}: {
+}: ThemeContext & {
   matches: SlashCommandSpec[];
   selectedIndex: number;
-  theme: Theme;
-  colorLevel: 0 | 1 | 2 | 3;
   maxWidth: number;
 }) {
   const border = inkColor(theme, 'accent', colorLevel);
@@ -93,11 +99,12 @@ function SlashCommandMenu({
   const visibleCount = 8;
   const start = Math.max(0, Math.min(selectedIndex - Math.floor(visibleCount / 2), matches.length - visibleCount));
   const slice = matches.slice(start, start + visibleCount);
+  const innerWidth = Math.max(16, maxWidth - 4);
 
   return <Box flexDirection="column" borderStyle="round" borderColor={border} paddingX={1}>
-    <Text color={border} bold>{theme.icons.hint} 斜杠命令 ({matches.length})</Text>
+    <Text color={border} bold>{truncateLine(`${theme.icons.hint} 斜杠命令 (${matches.length})`, innerWidth)}</Text>
     {slice.length === 0 ? (
-      <Text color={muted}>无匹配命令，按 Enter 本地提示或 Esc 关闭</Text>
+      <Text color={muted}>{truncateLine('无匹配命令，按 Enter 本地提示或 Esc 关闭', innerWidth)}</Text>
     ) : (
       slice.map((spec, idx) => {
         const realIndex = start + idx;
@@ -105,11 +112,11 @@ function SlashCommandMenu({
         const cmdLabel = spec.name + (spec.argsHint ? ' ' + spec.argsHint : '');
         const line = `${isSelected ? '▸' : ' '} ${cmdLabel.padEnd(28)} ${spec.description}`;
         return <Text key={spec.name} color={isSelected ? primary : undefined} inverse={isSelected}>
-          {truncateLine(line, Math.max(20, maxWidth - 4))}
+          {truncateLine(line, innerWidth)}
         </Text>;
       })
     )}
-    <Text color={muted}>↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭</Text>
+    <Text color={muted}>{truncateLine('↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭', innerWidth)}</Text>
   </Box>;
 }
 
@@ -130,12 +137,13 @@ function useTerminalSize() {
   return size;
 }
 
-function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
+function App({ events, ...options }: TuiOptions & { events: InputEvents }) {
   const { exit } = useApp();
   const { columns, rows } = useTerminalSize();
   const colorLevel = useMemo(() => detectColorLevel(), []);
 
   const [input, setInput] = useState('');
+  const [inputKey, setInputKey] = useState(0);
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const [draft, setDraft] = useState('');
@@ -153,6 +161,11 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
 
   function nextId(prefix: string) {
     return `${prefix}-${++itemSeq.current}`;
+  }
+
+  function replaceInput(nextValue: string) {
+    setInput(nextValue);
+    setInputKey(k => k + 1);
   }
 
   function appendItem(item: TranscriptItem) {
@@ -300,28 +313,22 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
     });
   }
 
-  // Layout geometry calculation for viewport & accurate mouse hit testing.
+  // Exact layout math ensuring header + middle + bottom + footer <= rows so Alternate Screen never scrolls.
   const showSidebar = columns >= 100 && sidebarOpen;
   const sidebarWidth = showSidebar ? 32 : 0;
-  const mainOuterWidth = Math.max(30, columns - sidebarWidth);
-  const mainInnerWidth = Math.max(16, mainOuterWidth - 4);
+  const mainOuterWidth = Math.max(24, columns - sidebarWidth);
+  const mainInnerWidth = Math.max(12, mainOuterWidth - 4);
 
   const headerHeight = 3;
   const footerHeight = 1;
   const menuHeight = slashMatches !== null ? Math.min(8, Math.max(1, slashMatches.length)) + 4 : 0;
   const bottomAreaHeight = pending
     ? 6
-    : activePanel === 'endpoint'
-      ? 11
-      : activePanel === 'model'
-        ? 11
-        : activePanel === 'thinking'
-          ? 10
-          : activePanel === 'theme'
-            ? 6
-            : 3 + menuHeight;
-  const middleOuterHeight = Math.max(5, rows - headerHeight - bottomAreaHeight - footerHeight);
-  const baseViewportHeight = Math.max(2, middleOuterHeight - 2);
+    : activePanel
+      ? PANEL_HEIGHT[activePanel]
+      : 3 + menuHeight;
+  const middleOuterHeight = Math.max(3, rows - headerHeight - bottomAreaHeight - footerHeight);
+  const baseViewportHeight = Math.max(1, middleOuterHeight - 2);
 
   const combinedItems = useMemo<TranscriptItem[]>(() => {
     if (!draft) return items;
@@ -340,28 +347,29 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
   }, [combinedItems, mainInnerWidth, theme.icons.title, theme.label]);
 
   const prelimSlice = sliceViewport(allLines, baseViewportHeight, scrollFromBottom);
-  const hasScrollBanner = prelimSlice.clampedScroll > 0;
+  const hasScrollBanner = prelimSlice.clampedScroll > 0 && baseViewportHeight >= 2;
   const effectiveViewportHeight = Math.max(1, baseViewportHeight - (hasScrollBanner ? 1 : 0));
   const viewport = sliceViewport(allLines, effectiveViewportHeight, scrollFromBottom);
-  // Header is rows 1..3; main box top border is row 4; first inner content row is 5 (+1 if scroll banner shown).
   const contentTopRow = headerHeight + 2 + (hasScrollBanner ? 1 : 0);
 
-  const mouseContextRef = useRef({
+  const liveRef = useRef({
     visible: viewport.visible,
     contentTopRow,
     mainOuterWidth,
     maxScroll: viewport.maxScroll,
+    blocked: !!pending || !!activePanel,
   });
-  mouseContextRef.current = {
+  liveRef.current = {
     visible: viewport.visible,
     contentTopRow,
     mainOuterWidth,
     maxScroll: viewport.maxScroll,
+    blocked: !!pending || !!activePanel,
   };
 
   useEffect(() => {
-    return mouse.subscribe(event => {
-      const ctx = mouseContextRef.current;
+    const offMouse = events.subscribeMouse(event => {
+      const ctx = liveRef.current;
       if (event.type === 'wheel') {
         setScrollFromBottom(prev => {
           const delta = event.direction === 'up' ? 3 : -3;
@@ -374,7 +382,23 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
         if (hitId) toggleThinkingBlock(hitId);
       }
     });
-  }, [mouse]);
+    const offShortcut = events.subscribeShortcut(shortcut => {
+      if (liveRef.current.blocked) return;
+      if (shortcut === 'ctrl-b') {
+        setSidebarOpen(prev => !prev);
+      } else if (shortcut === 'ctrl-o') {
+        toggleThinkingBlock();
+      } else if (shortcut === 'ctrl-t') {
+        const next = nextThinkingLevel(session.runtime.getThinkingLevel());
+        session.selectThinking(next);
+        appendItem({ id: nextId('sys'), kind: 'system', text: `思考强度已切换为 ${next}（已保存为全局默认）` });
+      }
+    });
+    return () => {
+      offMouse();
+      offShortcut();
+    };
+  }, [events, session]);
 
   useInput((value, key) => {
     if (key.ctrl && value === 'c') {
@@ -402,21 +426,6 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
 
     if (pending || activePanel) return;
 
-    if (key.ctrl && value === 'b') {
-      setSidebarOpen(prev => !prev);
-      return;
-    }
-    if (key.ctrl && value === 'o') {
-      toggleThinkingBlock();
-      return;
-    }
-    if (key.ctrl && value === 't') {
-      const next = nextThinkingLevel(runtime.getThinkingLevel());
-      session.selectThinking(next);
-      appendItem({ id: nextId('sys'), kind: 'system', text: `思考强度已切换为 ${next}（已保存为全局默认）` });
-      return;
-    }
-
     if (slashMatches !== null) {
       if (key.escape) {
         setMenuDismissed(true);
@@ -433,7 +442,7 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
         }
         if (key.tab) {
           const completed = completeSlashCommand(slashMatches[clampedMenuIndex]);
-          setInput(completed);
+          replaceInput(completed);
           if (completed.endsWith(' ')) setMenuDismissed(true);
           return;
         }
@@ -445,14 +454,13 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
     if (submitting.current) return;
     let value = rawValue;
 
-    // Intercept Enter while the slash popup menu has a highlighted command.
     if (slashMatches && slashMatches.length > 0) {
       const picked = slashMatches[clampedMenuIndex];
       const trimmed = value.trim();
       const exactMatch = trimmed === picked.name || (picked.aliases?.includes(trimmed) ?? false);
       if (!exactMatch) {
         if (picked.requiresArgs) {
-          setInput(completeSlashCommand(picked));
+          replaceInput(completeSlashCommand(picked));
           setMenuDismissed(true);
           return;
         }
@@ -462,11 +470,13 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
 
     if (!value.trim()) return;
     submitting.current = true;
-    setInput('');
+    replaceInput('');
     setMenuDismissed(false);
     setMenuIndex(0);
 
     const parsed = parseInput(value);
+    const isLongCommand = !('prompt' in parsed) && parsed.command === '/compact';
+    if (isLongCommand) setActivity('│ ≋ L3 正在手动压缩上下文…');
     try {
       if ('prompt' in parsed) {
         appendItem({ id: nextId('user'), kind: 'user', text: '› ' + stripVTControlCharacters(parsed.prompt) });
@@ -496,6 +506,7 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
         setScrollFromBottom(0);
       }
     } finally {
+      if (isLongCommand) setActivity('');
       submitting.current = false;
     }
   }
@@ -505,10 +516,12 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
     if (notice) appendItem({ id: nextId('sys'), kind: 'system', text: notice });
   }
 
+  const themeCtx: ThemeContext = { theme, colorLevel };
   const border = inkColor(theme, 'border', colorLevel);
   const borderAccent = inkColor(theme, 'borderAccent', colorLevel);
   const accent = inkColor(theme, 'accent', colorLevel);
   const primary = inkColor(theme, 'primary', colorLevel);
+  const textColor = inkColor(theme, 'text', colorLevel);
   const muted = inkColor(theme, 'muted', colorLevel);
   const thinkingColor = inkColor(theme, 'thinking', colorLevel);
   const userColor = inkColor(theme, 'userPrompt', colorLevel);
@@ -527,13 +540,11 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
   const footerRight = `/ 命令 · Ctrl+T 思考 · Ctrl+O 折叠 · Ctrl+B 侧栏 · Ctrl+C ${activity || pending ? '中断' : '退出'}`;
 
   return <Box flexDirection="column" width={columns} height={rows}>
-    {/* Top Christmas / Theme Header Bar */}
     <Box borderStyle="round" borderColor={border} paddingX={1} justifyContent="space-between" height={headerHeight}>
       <Text color={primary} bold>{headerLeftStr}</Text>
       <Text color={accent}>{headerRightStr}</Text>
     </Box>
 
-    {/* Middle Row: Main Scrollable Conversation + Optional Right Sidebar */}
     <Box flexDirection="row" height={middleOuterHeight}>
       <Box flexDirection="column" borderStyle="round" borderColor={border} paddingX={1} width={mainOuterWidth} height={middleOuterHeight}>
         {hasScrollBanner && (
@@ -552,25 +563,27 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
           if (line.kind === 'system') {
             return <Text key={key} color={muted}>{line.text}</Text>;
           }
-          return <Text key={key}>{line.text}</Text>;
+          return <Text key={key} color={textColor}>{line.text}</Text>;
         })}
       </Box>
 
       {showSidebar && (
         <Box flexDirection="column" borderStyle="round" borderColor={border} paddingX={1} width={sidebarWidth} height={middleOuterHeight}>
           <Text color={borderAccent} bold>{theme.icons.sidebar} 会话与端点</Text>
-          <Text>{truncateLine('端点: ' + target.endpointName, sidebarWidth - 4)}</Text>
+          <Text color={textColor}>{truncateLine('端点: ' + target.endpointName, sidebarWidth - 4)}</Text>
           <Text color={muted}>{truncateLine('Key:  ' + target.maskedKey, sidebarWidth - 4)}</Text>
           <Text color={primary}>{truncateLine('模型: ' + state.model, sidebarWidth - 4)}</Text>
           <Text color={accent}>{truncateLine('思考: ' + thinkingLevel + ' (Ctrl+T)', sidebarWidth - 4)}</Text>
-          <Text>{truncateLine('审批: ' + approvalLevel, sidebarWidth - 4)}</Text>
-          <Text color={muted}>{'─'.repeat(Math.max(4, sidebarWidth - 4))}</Text>
-          <Text color={borderAccent} bold>📊 上下文水位</Text>
-          <Text color={watermark.level === 'compaction' ? borderAccent : primary}>
-            {truncateLine(formatWatermarkBar(watermark, 10), sidebarWidth - 4)}
-          </Text>
-          <Text color={muted}>{truncateLine(`消息 ${state.recentMessages.length} 条 · 窗口 ${Math.round(runtime.policy.windowTokens / 1000)}K`, sidebarWidth - 4)}</Text>
-          {middleOuterHeight >= 15 && <>
+          <Text color={textColor}>{truncateLine('审批: ' + approvalLevel, sidebarWidth - 4)}</Text>
+          {middleOuterHeight >= 11 && <>
+            <Text color={muted}>{'─'.repeat(Math.max(4, sidebarWidth - 4))}</Text>
+            <Text color={borderAccent} bold>📊 上下文水位</Text>
+            <Text color={watermark.level === 'compaction' ? borderAccent : primary}>
+              {truncateLine(formatWatermarkBar(watermark, 10), sidebarWidth - 4)}
+            </Text>
+            <Text color={muted}>{truncateLine(`消息 ${state.recentMessages.length} 条 · 窗口 ${Math.round(runtime.policy.windowTokens / 1000)}K`, sidebarWidth - 4)}</Text>
+          </>}
+          {middleOuterHeight >= 18 && <>
             <Text color={muted}>{'─'.repeat(Math.max(4, sidebarWidth - 4))}</Text>
             <Text color={borderAccent} bold>{theme.icons.hint} 快捷键</Text>
             <Text color={muted}>/       命令菜单</Text>
@@ -583,24 +596,21 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
       )}
     </Box>
 
-    {/* Floating Slash Command Menu */}
     {slashMatches !== null && (
       <SlashCommandMenu
+        {...themeCtx}
         matches={slashMatches}
         selectedIndex={clampedMenuIndex}
-        theme={theme}
-        colorLevel={colorLevel}
         maxWidth={columns}
       />
     )}
 
-    {/* Interactive Modal / Approval / Input Box */}
     {pending ? (
-      <ApprovalPrompt key={pending.request.attemptId} columns={columns} theme={theme} colorLevel={colorLevel} {...pending} />
+      <ApprovalPrompt key={pending.request.attemptId} columns={columns} {...themeCtx} {...pending} />
     ) : activePanel === 'endpoint' ? (
       <EndpointPanel
-        theme={theme}
-        colorLevel={colorLevel}
+        {...themeCtx}
+        maxWidth={columns}
         endpoints={settings.endpoints}
         activeEndpoint={settings.activeEndpoint}
         userConfig={options.userConfig}
@@ -608,6 +618,7 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
         onActivateEndpoint={session.activateEndpoint}
         onUpdateUrl={session.changeEndpointUrl}
         onUpdateKey={session.changeEndpointKey}
+        onUpdateModels={session.changeEndpointModels}
         onToggleReasoning={session.toggleEndpointReasoningParam}
         onDeleteEndpoint={session.removeEndpointById}
         onTestEndpoint={session.testEndpoint}
@@ -615,8 +626,8 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
       />
     ) : activePanel === 'model' ? (
       <ModelPanel
-        theme={theme}
-        colorLevel={colorLevel}
+        {...themeCtx}
+        maxWidth={columns}
         models={target.models}
         currentModel={state.model}
         onSelectModel={session.selectModel}
@@ -624,16 +635,16 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
       />
     ) : activePanel === 'thinking' ? (
       <ThinkingPanel
-        theme={theme}
-        colorLevel={colorLevel}
+        {...themeCtx}
+        maxWidth={columns}
         current={thinkingLevel}
         onSelect={session.selectThinking}
         onClose={closePanel}
       />
     ) : activePanel === 'theme' ? (
       <ThemePanel
-        theme={theme}
-        colorLevel={colorLevel}
+        {...themeCtx}
+        maxWidth={columns}
         current={settings.theme}
         onSelect={(name: ThemeName) => session.selectTheme(name)}
         onClose={closePanel}
@@ -641,16 +652,21 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
     ) : activity ? (
       <Box borderStyle="round" borderColor={accent} paddingX={1} height={3}>
         <Text color={accent}><Spinner /> </Text>
-        <Text>{truncateLine(activity, Math.max(10, columns - 8))}</Text>
+        <Text color={textColor}>{truncateLine(activity, Math.max(10, columns - 8))}</Text>
       </Box>
     ) : (
       <Box borderStyle="round" borderColor={borderAccent} paddingX={1} height={3}>
         <Text color={accent}>{theme.icons.input} </Text>
-        <TextInput value={input} onChange={handleInputChange} onSubmit={submit} placeholder="输入问题或 / 调出命令菜单" />
+        <TextInput
+          key={inputKey}
+          value={input}
+          onChange={handleInputChange}
+          onSubmit={submit}
+          placeholder="输入问题或 / 调出命令菜单"
+        />
       </Box>
     )}
 
-    {/* Footer Status Bar */}
     <Box justifyContent="space-between" paddingX={1} height={footerHeight}>
       <Text color={primary}>{truncateLine(footerLeft, Math.max(10, Math.floor(columns * 0.55)))}</Text>
       <Text color={muted}>{truncateLine(footerRight, Math.max(10, columns - Math.floor(columns * 0.55) - 3))}</Text>
@@ -660,19 +676,26 @@ function App({ mouse, ...options }: TuiOptions & { mouse: MouseRegistrar }) {
 
 export async function startTui(options: TuiOptions) {
   const restoreScreen = enterAlternateScreen(process.stdout);
-  const listeners = new Set<(event: MouseEvent) => void>();
-  const mouse: MouseRegistrar = {
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+  const mouseListeners = new Set<(event: MouseEvent) => void>();
+  const shortcutListeners = new Set<(shortcut: GlobalShortcut) => void>();
+  const events: InputEvents = {
+    subscribeMouse(listener) {
+      mouseListeners.add(listener);
+      return () => mouseListeners.delete(listener);
+    },
+    subscribeShortcut(listener) {
+      shortcutListeners.add(listener);
+      return () => shortcutListeners.delete(listener);
     },
   };
-  const { stdin, cleanup } = process.stdout.isTTY
-    ? createFilteredStdin(process.stdin, event => { for (const fn of listeners) fn(event); })
-    : { stdin: process.stdin, cleanup: () => {} };
+  const { stdin, cleanup } = createFilteredStdin(
+    process.stdin,
+    event => { for (const fn of mouseListeners) fn(event); },
+    shortcut => { for (const fn of shortcutListeners) fn(shortcut); },
+  );
 
   try {
-    await render(<App {...options} mouse={mouse} />, {
+    await render(<App {...options} events={events} />, {
       stdin,
       exitOnCtrlC: false,
     }).waitUntilExit();

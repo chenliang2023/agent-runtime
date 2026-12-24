@@ -159,28 +159,26 @@ export class Runtime {
   }
 
   setModel(model: ModelClient, modelName: string) {
+    if (this.closed) throw new Error('会话已关闭');
     this.model = model;
-    this.state.model = modelName;
+    if (this.state.model !== modelName) {
+      this.log.setModel(modelName);
+      this.state.model = modelName;
+    }
   }
 
   getToolDefinitions(): ToolSchema[] {
     return this.options.tools.definitions();
   }
 
-  async manualCompact(signal?: AbortSignal): Promise<{ compacted: true; summary: string; turns: number } | { compacted: false; message: string }> {
-    if (this.closed) throw new Error('会话已关闭');
-    if (this.active) throw new Error('已有回合正在执行');
-    if (!this.turns.length) return { compacted: false, message: '当前会话暂无可压缩的对话历史' };
-    const count = this.turns.length > 1 ? this.turns.length - 1 : 1;
+  private async executeCompaction(count: number, signal: AbortSignal): Promise<string> {
     const history = this.state.recentMessages;
     const firstKept = this.turns[count];
     const boundary = firstKept ? history.indexOf(firstKept.user) : history.length;
     const summaries = this.turns.slice(0, count).flatMap(turn => turn.summaries);
-    const controller = new AbortController();
-    const effectiveSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
-    const baseSummary = await abortable(effectiveSignal, () =>
-      compact(this.model, this.state.globalSummary, history.slice(0, boundary), summaries, effectiveSignal));
-    effectiveSignal.throwIfAborted();
+    const baseSummary = await abortable(signal, () =>
+      compact(this.model, this.state.globalSummary, history.slice(0, boundary), summaries, signal));
+    signal.throwIfAborted();
     const replayFromSeq = firstKept ? firstKept.seq : this.log.nextSeq + 1;
     const event = this.log.append({ type: 'compaction', baseSummary, replayFromSeq });
     this.state.globalSummary = baseSummary;
@@ -189,7 +187,22 @@ export class Runtime {
     history.splice(0, boundary);
     this.options.onEvent(event);
     await this.refreshAnchors();
-    return { compacted: true, summary: baseSummary, turns: count };
+    return baseSummary;
+  }
+
+  async manualCompact(signal?: AbortSignal): Promise<{ compacted: true; summary: string; turns: number } | { compacted: false; message: string }> {
+    if (this.closed) throw new Error('会话已关闭');
+    if (this.active) throw new Error('已有回合正在执行');
+    if (!this.turns.length) return { compacted: false, message: '当前会话暂无可压缩的对话历史' };
+    this.active = new AbortController();
+    const effectiveSignal = signal ? AbortSignal.any([this.active.signal, signal]) : this.active.signal;
+    try {
+      const count = this.turns.length > 1 ? this.turns.length - 1 : 1;
+      const summary = await this.executeCompaction(count, effectiveSignal);
+      return { compacted: true, summary, turns: count };
+    } finally {
+      this.active = undefined;
+    }
   }
 
   private messages(instruction = system): Message[] {
@@ -248,22 +261,10 @@ export class Runtime {
     const count = this.turns.length - Math.max(1, this.policy.keepTurns);
     if (count <= 0) return;
     const { level } = this.watermarkStatus();
-    const firstKept = this.turns[count];
-    const history = this.state.recentMessages;
-    const boundary = history.indexOf(firstKept.user);
     if (level === 'compaction') {
-      const summaries = this.turns.slice(0, count).flatMap(turn => turn.summaries);
-      const baseSummary = await abortable(signal, () =>
-        compact(this.model, this.state.globalSummary, history.slice(0, boundary), summaries, signal));
-      signal.throwIfAborted();
-      const event = this.log.append({ type: 'compaction', baseSummary, replayFromSeq: firstKept.seq });
-      this.state.globalSummary = baseSummary;
-      this.state.lastCompactionSeq = event.seq;
-      this.turns.splice(0, count);
-      history.splice(0, boundary);
-      this.options.onEvent(event);
-      await this.refreshAnchors();
+      await this.executeCompaction(count, signal);
     } else if (level === 'prune') {
+      const boundary = this.state.recentMessages.indexOf(this.turns[count].user);
       this.prune(boundary);
     }
   }

@@ -12,6 +12,7 @@ import {
   loadCredentials,
   loadUserSettings,
   maskApiKey,
+  mergeEndpointModels,
   resolveActiveTarget,
   resolveApiKey,
   setActiveEndpoint,
@@ -20,6 +21,7 @@ import {
   setThinkingPreference,
   testEndpointConnection,
   updateEndpointApiKey,
+  updateEndpointModels,
   updateEndpointReasoningParam,
   updateEndpointUrl,
   upsertEndpoint,
@@ -88,7 +90,8 @@ export type CommandResult =
 const approvalUsage = '/approval [' + approvalLevels.join('|') + ']';
 const thinkingUsage = '/thinking [' + thinkingLevels.join('|') + ']';
 const themeUsage = '/theme [' + themeNames.join('|') + ']';
-const endpointUsage = '用法：/endpoint [list|use <名>|set-url <URL>|set-key <Key>|thinking-param <on|off>|test [名]|delete <名>]';
+const endpointUsage =
+  '用法：/endpoint [list|use <名>|set-url <URL>|set-key <Key>|set-models <m1,m2>|thinking-param <on|off>|test [名]|delete <名>]';
 
 function formatEndpointList(userConfig?: UserConfigOptions): string {
   const settings = loadUserSettings(userConfig);
@@ -106,8 +109,16 @@ function formatEndpointList(userConfig?: UserConfigOptions): string {
     const active = ep.id === settings.activeEndpoint ? ' [当前]' : '';
     const key = maskApiKey(creds[ep.id], env);
     const param = ep.sendReasoningEffort ? '思考参数:开' : '思考参数:关';
-    return `${index + 1}. ${ep.name} (${ep.id})${active}\n   ${ep.baseURL} · Key ${key} · 模型 ${ep.defaultModel} · ${param}`;
+    return `${index + 1}. ${ep.name} (${ep.id})${active}\n   ${ep.baseURL} · Key ${key} · 模型 ${ep.defaultModel} (${ep.models.length} 个) · ${param}`;
   }).join('\n');
+}
+
+function unreadyClient(reason: string): ModelClient {
+  return {
+    async decide() {
+      throw new Error(reason);
+    },
+  };
 }
 
 export function createSessionCommands({
@@ -150,22 +161,70 @@ export function createSessionCommands({
   let runtime = open(initial);
   let listed: SessionLabel[] | undefined;
 
-  function applyLiveTarget(modelOverride?: string) {
+  /**
+   * Applies the active global endpoint/model/thinking target to the live runtime.
+   * If the new endpoint is missing a valid API key, swaps in an unready client instead
+   * of silently keeping the previous endpoint's client.
+   */
+  function applyLiveTarget(modelOverride?: string, strict = false): { warning?: string } {
     const settings = currentSettings();
     const target = currentTarget(modelOverride);
     const modelName = modelOverride ?? target.model;
     sessionDefaultModel = modelName;
-    const client = buildClient(modelName);
-    runtime.setModel(client, modelName);
     runtime.setThinkingLevel(settings.thinking);
-    onSettingsChange?.(settings);
-    return { settings, target };
+    try {
+      const client = buildClient(modelName);
+      runtime.setModel(client, modelName);
+      onSettingsChange?.(settings);
+      return {};
+    } catch (error) {
+      if (strict) throw error;
+      const reason = stripVTControlCharacters(error instanceof Error ? error.message : String(error));
+      runtime.setModel(unreadyClient(reason), modelName);
+      onSettingsChange?.(settings);
+      return { warning: reason };
+    }
   }
 
   function switchTo(prepared?: ReturnType<typeof prepareResume>) {
     runtime = open(prepared, runtime);
     listed = undefined;
     return { resumed: !!prepared };
+  }
+
+  async function testEndpoint(targetName?: string) {
+    const settings = currentSettings();
+    const creds = loadCredentials(userConfig);
+    const env = userConfig?.env ?? process.env;
+    let endpointId: string | undefined;
+    let baseURL: string;
+    let apiKey: string | undefined;
+    let model: string;
+    let label: string;
+
+    if (targetName) {
+      const ep = findEndpoint(settings, targetName);
+      if (!ep) throw new Error('找不到端点：' + targetName);
+      endpointId = ep.id;
+      baseURL = ep.baseURL;
+      apiKey = resolveApiKey(creds[ep.id], env);
+      model = ep.defaultModel;
+      label = ep.name;
+    } else {
+      const target = currentTarget();
+      endpointId = target.source === 'endpoint' ? target.endpointId : undefined;
+      baseURL = target.baseURL;
+      apiKey = target.apiKey;
+      model = target.model;
+      label = target.endpointName;
+    }
+
+    const result = await testEndpointConnection({ baseURL, apiKey, model }, { fetchImpl });
+    if (result.ok && result.models?.length && endpointId) {
+      mergeEndpointModels(endpointId, result.models, userConfig);
+      onSettingsChange?.(currentSettings());
+    }
+    return { ...result, label, baseURL };
   }
 
   async function handleEndpointCommand(args: string): Promise<CommandResult> {
@@ -178,65 +237,53 @@ export function createSessionCommands({
       case 'use': {
         if (!restText) return '用法：/endpoint use <端点名或ID>';
         const { endpoint } = setActiveEndpoint(restText, userConfig);
-        try {
-          applyLiveTarget(endpoint.defaultModel);
-          return `已切换至端点 ${endpoint.name}（${endpoint.baseURL} · 模型 ${endpoint.defaultModel}），已保存为全局默认`;
-        } catch (error) {
-          onSettingsChange?.(currentSettings());
-          const reason = stripVTControlCharacters(error instanceof Error ? error.message : String(error));
-          return `已切换默认端点为 ${endpoint.name}，但客户端暂未就绪：${reason}`;
-        }
+        const { warning } = applyLiveTarget(endpoint.defaultModel);
+        return warning
+          ? `已切换默认端点为 ${endpoint.name}，但客户端暂未就绪：${warning}`
+          : `已切换至端点 ${endpoint.name}（${endpoint.baseURL} · 模型 ${endpoint.defaultModel}），已保存为全局默认`;
       }
       case 'set-url': {
         if (!restText) return '用法：/endpoint set-url <baseURL>';
         const updated = updateEndpointUrl(undefined, restText, userConfig);
-        try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
-        return `端点 ${updated.name} 的 baseURL 已更新为 ${updated.baseURL}`;
+        const { warning } = applyLiveTarget();
+        return warning
+          ? `端点 ${updated.name} 的 baseURL 已更新为 ${updated.baseURL}（注意：${warning}）`
+          : `端点 ${updated.name} 的 baseURL 已更新为 ${updated.baseURL}`;
       }
       case 'set-key': {
         if (!restText) return '用法：/endpoint set-key <apiKey或${ENV_VAR}>';
         const updated = updateEndpointApiKey(undefined, restText, userConfig);
         const masked = maskApiKey(restText, userConfig?.env);
-        try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
-        return `端点 ${updated.name} 的 API Key 已更新（${masked}），已加密隔离保存至用户目录`;
+        const { warning } = applyLiveTarget();
+        return warning
+          ? `端点 ${updated.name} 的 API Key 已更新（${masked}），但暂未就绪：${warning}`
+          : `端点 ${updated.name} 的 API Key 已更新（${masked}），已隔离保存至用户目录（不落盘到项目仓库）`;
+      }
+      case 'set-models': {
+        if (!restText) return '用法：/endpoint set-models <模型1,模型2,...>';
+        const list = restText.split(/[,\s]+/).map(item => item.trim()).filter(Boolean);
+        const updated = updateEndpointModels(undefined, list, userConfig);
+        applyLiveTarget(updated.defaultModel);
+        return `端点 ${updated.name} 的模型列表已更新为：${updated.models.join(', ')}`;
       }
       case 'thinking-param': {
         if (restText !== 'on' && restText !== 'off') return '用法：/endpoint thinking-param <on|off>';
         const updated = updateEndpointReasoningParam(undefined, restText === 'on', userConfig);
-        try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
+        applyLiveTarget();
         return `端点 ${updated.name} 的思考参数透传已${restText === 'on' ? '开启' : '关闭'}`;
       }
       case 'test': {
-        const settings = currentSettings();
-        const creds = loadCredentials(userConfig);
-        const env = userConfig?.env ?? process.env;
-        let baseURL: string;
-        let apiKey: string | undefined;
-        let model: string;
-        let label: string;
-        if (restText) {
-          const ep = findEndpoint(settings, restText);
-          if (!ep) return '找不到端点：' + restText;
-          baseURL = ep.baseURL;
-          apiKey = resolveApiKey(creds[ep.id], env);
-          model = ep.defaultModel;
-          label = ep.name;
-        } else {
-          const target = currentTarget();
-          baseURL = target.baseURL;
-          apiKey = target.apiKey;
-          model = target.model;
-          label = target.endpointName;
-        }
-        const result = await testEndpointConnection({ baseURL, apiKey, model }, { fetchImpl });
-        return `${label} (${baseURL})：${result.message}（${result.latencyMs} ms）`;
+        const result = await testEndpoint(restText || undefined);
+        return `${result.label} (${result.baseURL})：${result.message}（${result.latencyMs} ms）`;
       }
       case 'delete':
       case 'remove': {
         if (!restText) return '用法：/endpoint delete <端点名或ID>';
         const { removed } = deleteEndpoint(restText, userConfig);
-        try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
-        return `已删除端点 ${removed.name}`;
+        const { warning } = applyLiveTarget();
+        return warning
+          ? `已删除端点 ${removed.name}（当前配置未就绪：${warning}）`
+          : `已删除端点 ${removed.name}`;
       }
       default:
         return endpointUsage;
@@ -254,10 +301,11 @@ export function createSessionCommands({
           if (!args) return { panel: 'model' };
           if (/\s/.test(args)) return '用法：/model [模型ID[#思考档位]]';
           const { model, thinking } = setActiveModel(args, userConfig);
-          applyLiveTarget(model);
-          return thinking
+          const { warning } = applyLiveTarget(model);
+          const base = thinking
             ? `模型已切换为 ${model}，思考强度设为 ${thinking}（已保存为全局默认）`
             : `模型已切换为 ${model}（已保存为全局默认）`;
+          return warning ? `${base}；注意：${warning}` : base;
         }
         case '/thinking':
         case '/effort': {
@@ -364,47 +412,53 @@ export function createSessionCommands({
   // Helpers exposed for TUI interactive panels & shortcuts (persist + live apply).
   function saveAndApplyEndpoint(input: EndpointUpsertInput) {
     const { endpoint } = upsertEndpoint({ ...input, activate: input.activate ?? true }, userConfig);
-    try { applyLiveTarget(endpoint.defaultModel); } catch { onSettingsChange?.(currentSettings()); }
-    return endpoint;
+    const { warning } = applyLiveTarget(endpoint.defaultModel);
+    return { endpoint, warning };
   }
 
   function activateEndpoint(id: string) {
     const { endpoint } = setActiveEndpoint(id, userConfig);
-    try { applyLiveTarget(endpoint.defaultModel); } catch { onSettingsChange?.(currentSettings()); }
-    return endpoint;
+    const { warning } = applyLiveTarget(endpoint.defaultModel);
+    return { endpoint, warning };
   }
 
   function changeEndpointUrl(id: string, url: string) {
-    const updated = updateEndpointUrl(id, url, userConfig);
-    try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
-    return updated;
+    const endpoint = updateEndpointUrl(id, url, userConfig);
+    const { warning } = applyLiveTarget();
+    return { endpoint, warning };
   }
 
   function changeEndpointKey(id: string, key: string) {
-    const updated = updateEndpointApiKey(id, key, userConfig);
-    try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
-    return updated;
+    const endpoint = updateEndpointApiKey(id, key, userConfig);
+    const { warning } = applyLiveTarget();
+    return { endpoint, warning };
+  }
+
+  function changeEndpointModels(id: string, models: string[]) {
+    const endpoint = updateEndpointModels(id, models, userConfig);
+    const { warning } = applyLiveTarget(endpoint.defaultModel);
+    return { endpoint, warning };
   }
 
   function toggleEndpointReasoningParam(id: string) {
     const settings = currentSettings();
     const ep = findEndpoint(settings, id);
     if (!ep) throw new Error('找不到端点：' + id);
-    const updated = updateEndpointReasoningParam(id, !ep.sendReasoningEffort, userConfig);
-    try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
-    return updated;
+    const endpoint = updateEndpointReasoningParam(id, !ep.sendReasoningEffort, userConfig);
+    const { warning } = applyLiveTarget();
+    return { endpoint, warning };
   }
 
   function removeEndpointById(id: string) {
     const { removed } = deleteEndpoint(id, userConfig);
-    try { applyLiveTarget(); } catch { onSettingsChange?.(currentSettings()); }
-    return removed;
+    const { warning } = applyLiveTarget();
+    return { removed, warning };
   }
 
   function selectModel(modelSpec: string) {
     const result = setActiveModel(modelSpec, userConfig);
-    applyLiveTarget(result.model);
-    return result;
+    const { warning } = applyLiveTarget(result.model);
+    return { ...result, warning };
   }
 
   function selectThinking(level: ThinkingLevel) {
@@ -420,27 +474,6 @@ export function createSessionCommands({
     return theme;
   }
 
-  async function testEndpoint(id?: string) {
-    const settings = currentSettings();
-    const creds = loadCredentials(userConfig);
-    const env = userConfig?.env ?? process.env;
-    if (id) {
-      const ep = findEndpoint(settings, id);
-      if (!ep) throw new Error('找不到端点：' + id);
-      return testEndpointConnection({
-        baseURL: ep.baseURL,
-        apiKey: resolveApiKey(creds[ep.id], env),
-        model: ep.defaultModel,
-      }, { fetchImpl });
-    }
-    const target = currentTarget();
-    return testEndpointConnection({
-      baseURL: target.baseURL,
-      apiKey: target.apiKey,
-      model: target.model,
-    }, { fetchImpl });
-  }
-
   return {
     get runtime() { return runtime; },
     execute,
@@ -450,6 +483,7 @@ export function createSessionCommands({
     activateEndpoint,
     changeEndpointUrl,
     changeEndpointKey,
+    changeEndpointModels,
     toggleEndpointReasoningParam,
     removeEndpointById,
     selectModel,

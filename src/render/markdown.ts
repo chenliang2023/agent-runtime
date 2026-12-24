@@ -4,8 +4,9 @@ import { Chalk } from 'chalk';
 import { Marked } from 'marked';
 import stringWidth from 'string-width';
 import { renderMath } from './math.js';
+import { detectColorLevel } from './theme.js';
 
-const color = new Chalk({ level: 1 });
+const color = new Chalk({ level: detectColorLevel() || 1 });
 let highlighter: typeof import('cli-highlight') | undefined;
 const markdown = new Marked({
   extensions: [{

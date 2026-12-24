@@ -284,12 +284,20 @@ export function upsertEndpoint(input: EndpointUpsertInput, options?: UserConfigO
   return { settings: next, endpoint };
 }
 
-export function updateEndpointUrl(target: string | undefined, rawUrl: string, options?: UserConfigOptions): EndpointConfig {
+function resolveEditableEndpoint(target: string | undefined, options?: UserConfigOptions) {
   const settings = loadUserSettings(options);
   const endpoint = target ? findEndpoint(settings, target) : settings.endpoints.find(e => e.id === settings.activeEndpoint);
   if (!endpoint) throw new Error('未找到可更新的端点，请先用 /endpoint 新增端点');
-  const baseURL = normalizeBaseUrl(rawUrl);
-  const updated: EndpointConfig = { ...endpoint, baseURL };
+  return { settings, endpoint };
+}
+
+function mutateEndpoint(
+  target: string | undefined,
+  transform: (endpoint: EndpointConfig) => EndpointConfig,
+  options?: UserConfigOptions,
+): EndpointConfig {
+  const { settings, endpoint } = resolveEditableEndpoint(target, options);
+  const updated = transform(endpoint);
   saveUserSettings({
     ...settings,
     endpoints: settings.endpoints.map(ep => ep.id === endpoint.id ? updated : ep),
@@ -297,10 +305,13 @@ export function updateEndpointUrl(target: string | undefined, rawUrl: string, op
   return updated;
 }
 
+export function updateEndpointUrl(target: string | undefined, rawUrl: string, options?: UserConfigOptions): EndpointConfig {
+  const baseURL = normalizeBaseUrl(rawUrl);
+  return mutateEndpoint(target, ep => ({ ...ep, baseURL }), options);
+}
+
 export function updateEndpointApiKey(target: string | undefined, apiKey: string, options?: UserConfigOptions): EndpointConfig {
-  const settings = loadUserSettings(options);
-  const endpoint = target ? findEndpoint(settings, target) : settings.endpoints.find(e => e.id === settings.activeEndpoint);
-  if (!endpoint) throw new Error('未找到可更新的端点，请先用 /endpoint 新增端点');
+  const { endpoint } = resolveEditableEndpoint(target, options);
   const trimmed = apiKey.trim();
   if (!trimmed) throw new Error('API Key 不能为空');
   const creds = loadCredentials(options);
@@ -309,18 +320,36 @@ export function updateEndpointApiKey(target: string | undefined, apiKey: string,
   return endpoint;
 }
 
+export function updateEndpointModels(
+  target: string | undefined, models: string[], options?: UserConfigOptions,
+): EndpointConfig {
+  const cleaned = Array.from(new Set(models.map(m => m.trim()).filter(Boolean)));
+  if (!cleaned.length) throw new Error('模型列表不能为空');
+  return mutateEndpoint(target, ep => ({
+    ...ep,
+    models: cleaned,
+    defaultModel: cleaned.includes(ep.defaultModel) ? ep.defaultModel : cleaned[0],
+  }), options);
+}
+
+export function mergeEndpointModels(
+  target: string | undefined, discovered: string[], options?: UserConfigOptions,
+): EndpointConfig | undefined {
+  if (!discovered.length) return undefined;
+  try {
+    return mutateEndpoint(target, ep => {
+      const merged = Array.from(new Set([...ep.models, ...discovered.slice(0, 30)]));
+      return { ...ep, models: merged };
+    }, options);
+  } catch {
+    return undefined;
+  }
+}
+
 export function updateEndpointReasoningParam(
   target: string | undefined, enabled: boolean, options?: UserConfigOptions,
 ): EndpointConfig {
-  const settings = loadUserSettings(options);
-  const endpoint = target ? findEndpoint(settings, target) : settings.endpoints.find(e => e.id === settings.activeEndpoint);
-  if (!endpoint) throw new Error('未找到可更新的端点，请先用 /endpoint 新增端点');
-  const updated: EndpointConfig = { ...endpoint, sendReasoningEffort: enabled };
-  saveUserSettings({
-    ...settings,
-    endpoints: settings.endpoints.map(ep => ep.id === endpoint.id ? updated : ep),
-  }, options);
-  return updated;
+  return mutateEndpoint(target, ep => ({ ...ep, sendReasoningEffort: enabled }), options);
 }
 
 export function setActiveEndpoint(target: string, options?: UserConfigOptions): { settings: UserSettings; endpoint: EndpointConfig } {

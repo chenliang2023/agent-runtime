@@ -3,7 +3,7 @@ import stringWidth from 'string-width';
 import { expect, test } from 'vitest';
 import { formatThinkingBlock, formatWatermarkBar } from '../src/render/events.js';
 import { detectColorLevel, getTheme, inkColor } from '../src/render/theme.js';
-import { createMouseChunkSplitter, enterAlternateScreen, type MouseEvent } from '../src/tui/screen.js';
+import { createMouseChunkSplitter, enterAlternateScreen, type GlobalShortcut, type MouseEvent } from '../src/tui/screen.js';
 import { buildViewportLines, hitTestThinking, sliceViewport, wrapTerminalLine, type TranscriptItem } from '../src/tui/viewport.js';
 
 test('theme defaults to christmas and automatically downgrades TrueColor on low-color terminals', () => {
@@ -24,6 +24,7 @@ test('theme defaults to christmas and automatically downgrades TrueColor on low-
   expect(classic.label).toBe('经典深色');
   expect(inkColor(classic, 'accent', 3)).toBe('#38BDF8');
   expect(inkColor(classic, 'accent', 1)).toBe('cyan');
+  expect(inkColor(classic, 'accent', 0)).toBeUndefined();
 });
 
 test('enterAlternateScreen enters and cleanly restores TTY buffer, and no-ops on non-TTY', () => {
@@ -45,12 +46,13 @@ test('enterAlternateScreen enters and cleanly restores TTY buffer, and no-ops on
   expect(nonTtyWrites).toEqual([]);
 });
 
-test('SGR mouse splitter extracts clicks & wheel scrolls across chunk boundaries without leaking to text input', () => {
+test('SGR mouse splitter extracts clicks, wheel scrolls & Ctrl+B/O/T shortcuts without leaking to text input', () => {
   const events: MouseEvent[] = [];
-  const splitter = createMouseChunkSplitter(event => events.push(event));
+  const shortcuts: GlobalShortcut[] = [];
+  const splitter = createMouseChunkSplitter(event => events.push(event), s => shortcuts.push(s));
 
-  // Normal text + left click + release + wheel up + split wheel down.
-  const out1 = splitter.push('abc\x1b[<0;12;7M\x1b[<0;12;7mdef\x1b[<64;20;9M\x1b[<65;');
+  // Normal text + left click + release + wheel up + Ctrl+T/O/B + split wheel down.
+  const out1 = splitter.push('abc\x1b[<0;12;7M\x1b[<0;12;7m\x14def\x0f\x1b[<64;20;9M\x02\x1b[<65;');
   const out2 = splitter.push('20;9Mxyz');
   expect(out1 + out2).toBe('abcdefxyz');
   expect(events).toEqual([
@@ -58,6 +60,7 @@ test('SGR mouse splitter extracts clicks & wheel scrolls across chunk boundaries
     { type: 'wheel', direction: 'up', col: 20, row: 9 },
     { type: 'wheel', direction: 'down', col: 20, row: 9 },
   ]);
+  expect(shortcuts).toEqual(['ctrl-t', 'ctrl-o', 'ctrl-b']);
 });
 
 test('thinking blocks default collapsed, expand cleanly, and support click row hit-testing', () => {

@@ -3,6 +3,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { Command, Option } from 'commander';
 import { config } from 'dotenv';
 import { approvalLevels, type ApprovalLevel } from '../domain.js';
+import type { ModelClient } from '../model/index.js';
 import { formatExperiences, formatSessionList } from '../render/listings.js';
 import { formatTrace } from '../render/trace.js';
 import {
@@ -13,37 +14,9 @@ import type { ResolvedModelTarget } from '../user-config.js';
 config({ quiet: true });
 const workspace = process.cwd();
 
-async function createClientForTarget(target: ResolvedModelTarget) {
+async function createTargetClientFactory() {
   const { createOpenAICompatibleClient } = await import('../model/deepseek.js');
-  if (!target.apiKey) {
-    if (target.source === 'env') {
-      throw new Error('请在环境变量或 .env 中设置 DEEPSEEK_API_KEY，或在 TUI 中运行 /endpoint 配置端点');
-    }
-    throw new Error(`端点 ${target.endpointName} 未配置可用的 API Key，请运行 /endpoint 设置`);
-  }
-  return createOpenAICompatibleClient({
-    apiKey: target.apiKey,
-    baseURL: target.baseURL,
-    model: target.model,
-    thinking: target.thinking,
-    sendReasoningEffort: target.sendReasoningEffort,
-  });
-}
-
-async function openTui(id?: string) {
-  let initial: ReturnType<typeof import('../runtime/index.js').prepareResume> | undefined;
-  if (id !== undefined) {
-    const { prepareResume } = await import('../runtime/index.js');
-    initial = prepareResume(workspace, id);
-  }
-  if (!process.stdin.isTTY) throw new Error('请在交互式终端启动，或使用 agent run "问题"');
-  const [{ createOpenAICompatibleClient }, { resolveActiveTarget }] = await Promise.all([
-    import('../model/deepseek.js'),
-    import('../user-config.js'),
-  ]);
-  const startupTarget = resolveActiveTarget({ modelOverride: initial?.model });
-
-  function buildFromTarget(target: ResolvedModelTarget) {
+  return function buildClient(target: ResolvedModelTarget): ModelClient {
     if (!target.apiKey) {
       if (target.source === 'env') {
         throw new Error('请在环境变量或 .env 中设置 DEEPSEEK_API_KEY，或在 TUI 中运行 /endpoint 配置端点');
@@ -57,28 +30,23 @@ async function openTui(id?: string) {
       thinking: target.thinking,
       sendReasoningEffort: target.sendReasoningEffort,
     });
-  }
-
-  // Allow opening TUI even before the user sets an API key so they can configure via /endpoint,
-  // while still validating eagerly on resume/turn when a key is missing.
-  const createModelForTarget = (target: ResolvedModelTarget) => buildFromTarget(target);
-  const createModel = (name: string) => buildFromTarget(resolveActiveTarget({ modelOverride: name }));
-
-  const [{ createTools }, { startTui }] = await Promise.all([import('../tools/index.js'), import('../tui/index.js')]);
-  const initialSafeClient = (target: ResolvedModelTarget) => {
-    try {
-      return buildFromTarget(target);
-    } catch (error) {
-      // Only defer missing-key error on initial startup when there is no initial resumed session.
-      if (!initial && !target.apiKey) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-          decide: async () => { throw new Error(message); },
-        };
-      }
-      throw error;
-    }
   };
+}
+
+async function openTui(id?: string) {
+  let initial: ReturnType<typeof import('../runtime/index.js').prepareResume> | undefined;
+  if (id !== undefined) {
+    const { prepareResume } = await import('../runtime/index.js');
+    initial = prepareResume(workspace, id);
+  }
+  if (!process.stdin.isTTY) throw new Error('请在交互式终端启动，或使用 agent run "问题"');
+  const [buildClient, { resolveActiveTarget }, { createTools }, { startTui }] = await Promise.all([
+    createTargetClientFactory(),
+    import('../user-config.js'),
+    import('../tools/index.js'),
+    import('../tui/index.js'),
+  ]);
+  const startupTarget = resolveActiveTarget({ modelOverride: initial?.model });
 
   let initialized = false;
   await startTui({
@@ -86,13 +54,18 @@ async function openTui(id?: string) {
     tools: createTools(workspace),
     defaultModel: startupTarget.model,
     initial,
-    createModel,
+    createModel: name => buildClient(resolveActiveTarget({ modelOverride: name })),
     createModelForTarget: target => {
       if (!initialized) {
         initialized = true;
-        return initialSafeClient(target);
+        if (!initial && !target.apiKey) {
+          const message = target.source === 'env'
+            ? '请在环境变量或 .env 中设置 DEEPSEEK_API_KEY，或在 TUI 中运行 /endpoint 配置端点'
+            : `端点 ${target.endpointName} 未配置可用的 API Key，请运行 /endpoint 设置`;
+          return { decide: async () => { throw new Error(message); } };
+        }
       }
-      return createModelForTarget(target);
+      return buildClient(target);
     },
   });
 }
@@ -134,14 +107,15 @@ program.command('run <prompt>').description('运行一个回合并输出回答')
   .addOption(new Option('--approval <level>', '审批级别').choices(approvalLevels))
   .option('--yes', '自动允许需要询问的操作')
   .action(async (prompt: string, options: { approval?: ApprovalLevel; yes?: boolean }) => {
-    const [{ Runtime }, { resolveActiveTarget }, { createTools }, { renderMarkdown }] = await Promise.all([
+    const [{ Runtime }, { resolveActiveTarget }, buildClient, { createTools }, { renderMarkdown }] = await Promise.all([
       import('../runtime/index.js'),
       import('../user-config.js'),
+      createTargetClientFactory(),
       import('../tools/index.js'),
       import('../render/markdown.js'),
     ]);
     const target = resolveActiveTarget();
-    const model = await createClientForTarget(target);
+    const model = buildClient(target);
     const runtime = new Runtime({
       workspace,
       model,

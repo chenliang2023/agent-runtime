@@ -4,6 +4,8 @@ export type MouseEvent =
   | { type: 'click'; col: number; row: number }
   | { type: 'wheel'; direction: 'up' | 'down'; col: number; row: number };
 
+export type GlobalShortcut = 'ctrl-b' | 'ctrl-o' | 'ctrl-t';
+
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h';
 const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l';
 
@@ -26,6 +28,12 @@ export function enterAlternateScreen(stdout: NodeJS.WriteStream): () => void {
 const SGR_MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
 const INCOMPLETE_SGR_RE = /\x1b(?:\[(?:<[\d;]*)?)?$/;
 
+const SHORTCUT_BYTES: Record<string, GlobalShortcut> = {
+  '\x02': 'ctrl-b',
+  '\x0f': 'ctrl-o',
+  '\x14': 'ctrl-t',
+};
+
 export function parseSgrMouse(button: number, col: number, row: number, action: string): MouseEvent | undefined {
   if (button === 64 && action === 'M') return { type: 'wheel', direction: 'up', col, row };
   if (button === 65 && action === 'M') return { type: 'wheel', direction: 'down', col, row };
@@ -37,11 +45,27 @@ export function parseSgrMouse(button: number, col: number, row: number, action: 
 }
 
 /**
- * Splits incoming terminal stdin chunks into regular keystroke data and SGR mouse events,
- * buffering incomplete trailing SGR escape prefixes across chunk boundaries.
+ * Splits incoming terminal stdin chunks into regular keystroke data, SGR mouse events,
+ * and intercepted global Ctrl shortcuts (Ctrl+B/O/T) so neither mouse sequences nor
+ * global shortcuts leak characters into ink-text-input.
  */
-export function createMouseChunkSplitter(onMouse: (event: MouseEvent) => void) {
+export function createMouseChunkSplitter(
+  onMouse: (event: MouseEvent) => void,
+  onShortcut?: (shortcut: GlobalShortcut) => void,
+) {
   let pending = '';
+
+  function stripShortcuts(segment: string): string {
+    if (!onShortcut) return segment;
+    let out = '';
+    for (const ch of segment) {
+      const shortcut = SHORTCUT_BYTES[ch];
+      if (shortcut) onShortcut(shortcut);
+      else out += ch;
+    }
+    return out;
+  }
+
   return {
     push(chunk: string): string {
       const data = pending + chunk;
@@ -52,7 +76,7 @@ export function createMouseChunkSplitter(onMouse: (event: MouseEvent) => void) {
       SGR_MOUSE_RE.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = SGR_MOUSE_RE.exec(data)) !== null) {
-        passthrough += data.slice(lastIndex, match.index);
+        passthrough += stripShortcuts(data.slice(lastIndex, match.index));
         const event = parseSgrMouse(Number(match[1]), Number(match[2]), Number(match[3]), match[4]);
         if (event) onMouse(event);
         lastIndex = match.index + match[0].length;
@@ -61,17 +85,17 @@ export function createMouseChunkSplitter(onMouse: (event: MouseEvent) => void) {
       const tail = data.slice(lastIndex);
       const incomplete = INCOMPLETE_SGR_RE.exec(tail);
       if (incomplete && incomplete[0].startsWith('\x1b[<')) {
-        passthrough += tail.slice(0, incomplete.index);
+        passthrough += stripShortcuts(tail.slice(0, incomplete.index));
         pending = incomplete[0];
       } else {
-        passthrough += tail;
+        passthrough += stripShortcuts(tail);
       }
       return passthrough;
     },
     flush(): string {
       const rest = pending;
       pending = '';
-      return rest;
+      return stripShortcuts(rest);
     },
   };
 }
@@ -79,9 +103,10 @@ export function createMouseChunkSplitter(onMouse: (event: MouseEvent) => void) {
 export function createFilteredStdin(
   source: NodeJS.ReadStream,
   onMouse: (event: MouseEvent) => void,
+  onShortcut?: (shortcut: GlobalShortcut) => void,
 ): { stdin: NodeJS.ReadStream; cleanup: () => void } {
   const proxy = new PassThrough();
-  const splitter = createMouseChunkSplitter(onMouse);
+  const splitter = createMouseChunkSplitter(onMouse, onShortcut);
 
   const onData = (chunk: Buffer | string) => {
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');

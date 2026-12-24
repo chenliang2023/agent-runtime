@@ -11,13 +11,13 @@ import type { TraceRecord } from '../store/trace.js';
 import type { ResolvedModelTarget } from '../user-config.js';
 import { sessionLabel } from './listings.js';
 import { renderMarkdown } from './markdown.js';
-import { getTheme } from './theme.js';
+import { detectColorLevel, getTheme } from './theme.js';
 
 export const approvalLabels = {
   allow_once: '允许一次', allow_session: '本次会话总是允许', deny: '拒绝',
 };
 
-const color = new Chalk({ level: 1 });
+const color = new Chalk({ level: detectColorLevel() || 1 });
 type DisplayEvent = RuntimeEvent | ({ type: 'attempt.end' } & TraceRecord);
 
 const success = color.green('✓');

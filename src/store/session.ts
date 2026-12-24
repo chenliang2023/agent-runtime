@@ -45,6 +45,7 @@ type SessionEvent =
   | { type: 'experience.injection'; turn: number; ids: string[] }
   | ({ type: 'session.start' } & SessionInfo)
   | { type: 'session.renamed'; name: string }
+  | { type: 'session.model'; model: string }
   | { type: 'turn.start'; turn: number }
   | { type: 'message.user'; turn: number; content: string }
   | ({ type: 'message.assistant'; turn: number } & Decision)
@@ -99,6 +100,12 @@ class SessionLog {
     this.title = name;
   }
 
+  setModel(model: string) {
+    const cleaned = cleanName(model);
+    if (!cleaned) throw new Error('模型名称不能为空');
+    this.append({ type: 'session.model', model: cleaned });
+  }
+
   append<T extends SessionEvent>(event: T) {
     const timed = event.type === 'attempt.start' || event.type === 'approval.requested' || event.type === 'approval.decided';
     const entry = { ...event, seq: this.seq + 1, ...(timed ? { timestamp: Date.now() } : {}) };
@@ -143,6 +150,8 @@ function validEvent(event: LoggedEvent) {
   switch (event.type) {
     case 'session.renamed':
       return typeof event.name === 'string' && !!cleanName(event.name);
+    case 'session.model':
+      return typeof event.model === 'string' && !!cleanName(event.model);
     case 'turn.start':
     case 'turn.end':
       return Number.isSafeInteger(event.turn);
@@ -199,12 +208,14 @@ function readLog(workspace: string, id: string) {
     }
   }
   if (!start) throw new Error('无效的会话日志 ' + id);
-  // Names belong to the entire Session, including events before the Keep Window.
+  // Names and latest model belong to the entire Session, including events before the Keep Window.
   const first = events.find(event => event.type === 'message.user');
   const renamed = events.findLast(event => event.type === 'session.renamed');
+  const modelChanged = events.findLast(event => event.type === 'session.model');
   const title = renamed ? cleanName(renamed.name) : first && defaultName(first.content);
+  const effectiveStart = modelChanged ? { ...start, model: cleanName(modelChanged.model) } : start;
   const log = new SessionLog(path, seq, data.endsWith('\n') ? '' : '\n', title);
-  return { path, events, start, log, turn, first };
+  return { path, events, start: effectiveStart, log, turn, first };
 }
 
 export function replaySession(workspace: string, id: string) {

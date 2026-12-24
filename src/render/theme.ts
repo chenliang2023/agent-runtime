@@ -1,5 +1,7 @@
-import { Chalk, type ColorSupportLevel } from 'chalk';
+import type { ColorSupportLevel } from 'chalk';
 import type { ThemeName } from '../domain.js';
+
+export type { ColorSupportLevel };
 
 export interface ThemePalette {
   border: string;
@@ -12,7 +14,6 @@ export interface ThemePalette {
   muted: string;
   thinking: string;
   userPrompt: string;
-  selectionBg: string;
   fallback: {
     border: string;
     borderAccent: string;
@@ -44,6 +45,11 @@ export interface Theme {
   icons: ThemeIcons;
 }
 
+export interface ThemeContext {
+  theme: Theme;
+  colorLevel: ColorSupportLevel;
+}
+
 export function detectColorLevel(env: NodeJS.ProcessEnv = process.env, isTTY = !!process.stdout?.isTTY): ColorSupportLevel {
   if (env.NO_COLOR !== undefined) return 0;
   if (env.FORCE_COLOR !== undefined) {
@@ -64,15 +70,12 @@ export function detectColorLevel(env: NodeJS.ProcessEnv = process.env, isTTY = !
   return 1;
 }
 
-export function createThemeChalk(level: ColorSupportLevel = detectColorLevel()) {
-  return new Chalk({ level });
-}
-
 export function inkColor(
   theme: Theme,
   role: keyof ThemePalette['fallback'],
   level: ColorSupportLevel = detectColorLevel(),
-): string {
+): string | undefined {
+  if (level === 0) return undefined;
   return level >= 2 ? theme.palette[role] : theme.palette.fallback[role];
 }
 
@@ -92,7 +95,6 @@ export const themes: Record<ThemeName, Theme> = {
       muted: '#8B949E',
       thinking: '#C9B48C',
       userPrompt: '#F2C94C',
-      selectionBg: '#1F4D36',
       fallback: {
         border: 'green',
         borderAccent: 'red',
@@ -130,7 +132,6 @@ export const themes: Record<ThemeName, Theme> = {
       muted: '#9CA3AF',
       thinking: '#A78BFA',
       userPrompt: '#38BDF8',
-      selectionBg: '#1E3A5F',
       fallback: {
         border: 'gray',
         borderAccent: 'cyan',

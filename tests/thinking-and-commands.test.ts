@@ -190,18 +190,92 @@ test('all 8 new slash commands work end-to-end with global persistence and live 
   expect(statusOut).toContain('medium');
   expect(statusOut).toContain('ask');
 
+  // /endpoint set-models updates models, and /endpoint test merges discovered models.
+  expect(await exec('/endpoint set-models gpt-4o, deepseek-reasoner')).toContain('gpt-4o');
+  expect(loadUserSettings(userConfig).endpoints[0]?.models).toEqual(['gpt-4o', 'deepseek-reasoner']);
+  expect(await exec('/endpoint test')).toContain('连接成功');
+  expect(loadUserSettings(userConfig).endpoints[0]?.models).toContain('claude-sonnet-4');
+
   // /compact compresses history and updates Global Summary.
-  await session.runtime.turn('先聊一轮');
+  await session.runtime.turn('先聊一个回合');
   const compactOut = await exec('/compact');
   expect(compactOut).toContain('已完成 L3 手动压缩');
   expect(session.runtime.state.globalSummary).toContain('压缩完成');
 
-  // /clear signals viewport clear without wiping runtime conversation memory.
-  await session.runtime.turn('保留这轮记忆');
-  expect(await exec('/clear')).toEqual({ clear: true });
-  expect(session.runtime.state.recentMessages.length).toBeGreaterThan(0);
-
+  // Model change is persisted to Session Log and restored on Resume.
+  const switchedId = session.runtime.state.sessionId;
+  await exec('/model gpt-4o');
   session.runtime.close();
+  const resumed = Runtime.resume({
+    workspace, sessionId: switchedId,
+    model: { decide: async () => ({ content: 'ok' }) },
+    tools: createTools(workspace), onEvent: () => {},
+  });
+  expect(resumed.state.model).toBe('gpt-4o');
+  resumed.close();
+
+  // /clear signals viewport clear without wiping runtime conversation memory.
+  const fresh = createSessionCommands({
+    workspace, tools: createTools(workspace), defaultModel: 'gpt-4o', userConfig, onEvent: () => {},
+    createModel: () => ({ decide: async () => ({ content: 'ok' }) }),
+  });
+  await fresh.runtime.turn('保留这轮记忆');
+  expect(await fresh.execute({ command: '/clear', args: '' })).toEqual({ clear: true });
+  expect(fresh.runtime.state.recentMessages.length).toBeGreaterThan(0);
+  fresh.runtime.close();
+});
+
+test('switching to an endpoint with missing key replaces the live client instead of calling the old one', async () => {
+  const { workspace, homeDir } = await setupEnv();
+  const userConfig = { homeDir, env: {} as NodeJS.ProcessEnv };
+  upsertEndpoint({
+    name: 'Ready Relay', baseURL: 'https://ready.example.com/v1', apiKey: 'sk-ready-1234', defaultModel: 'm-ready',
+  }, userConfig);
+  upsertEndpoint({
+    name: 'Broken Relay', baseURL: 'https://broken.example.com/v1', apiKey: '${MISSING_VAR}', defaultModel: 'm-broken', activate: false,
+  }, userConfig);
+
+  let oldClientCalled = 0;
+  const session = createSessionCommands({
+    workspace, tools: createTools(workspace), defaultModel: 'm-ready', userConfig, onEvent: () => {},
+    createModel: () => ({ decide: async () => ({ content: 'unused' }) }),
+    createModelForTarget: target => {
+      if (!target.apiKey) throw new Error('端点未配置 API Key');
+      return {
+        decide: async () => { oldClientCalled++; return { content: 'from-ready' }; },
+      };
+    },
+  });
+
+  expect(await session.runtime.turn('hi')).toEqual({ answer: 'from-ready' });
+  expect(oldClientCalled).toBe(1);
+
+  const msg = await session.execute({ command: '/endpoint', args: 'use Broken Relay' });
+  expect(msg).toContain('暂未就绪');
+  const turnRes = await session.runtime.turn('should fail');
+  expect(turnRes).toEqual({ error: '模型请求重试后仍失败：端点未配置 API Key' });
+  expect(oldClientCalled).toBe(1);
+  session.runtime.close();
+});
+
+test('manualCompact respects runtime.interrupt()', async () => {
+  const { workspace } = await setupEnv();
+  const model: ModelClient = {
+    async decide({ messages, signal }) {
+      if (messages[0]?.content.includes('压缩为新的背景摘要')) {
+        return await new Promise((_, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      }
+      return { content: 'ok' };
+    },
+  };
+  const runtime = new Runtime({ workspace, model, tools: createTools(workspace), onEvent: () => {} });
+  await runtime.turn('测试中断');
+  const pending = runtime.manualCompact();
+  runtime.interrupt();
+  await expect(pending).rejects.toThrow();
+  runtime.close();
 });
 
 test('slash command menu filters in real time and stays hidden for paths, escapes, and arguments', () => {
