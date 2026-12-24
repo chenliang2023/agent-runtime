@@ -2,18 +2,43 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { validateSessionId } from './session.js';
 
 const run = promisify(execFile);
 
-export async function readAnchors(workspace: string) {
+export function todoAnchorPath(workspace: string, sessionId?: string): string {
+  if (sessionId !== undefined) {
+    validateSessionId(sessionId);
+    return join(workspace, '.agent', 'anchors', 'sessions', sessionId, 'todo.json');
+  }
+  return join(workspace, '.agent', 'anchors', 'todo.json');
+}
+
+async function readOptionalFile(path: string): Promise<string | undefined> {
+  return await readFile(path, 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  });
+}
+
+export async function readAnchors(workspace: string, sessionId?: string) {
   const anchors: Record<string, string> = {};
-  for (const file of ['todo.json', 'plan.md', 'decisions.md']) {
-    const path = join(workspace, '.agent', 'anchors', file);
-    const value = await readFile(path, 'utf8').catch(error => {
-      if (error.code === 'ENOENT') return '';
-      throw error;
-    });
-    if (value.trim()) anchors[file] = value.trimEnd();
+
+  let todoValue: string | undefined;
+  if (sessionId !== undefined) {
+    todoValue = await readOptionalFile(todoAnchorPath(workspace, sessionId));
+    // Fall back to workspace-level todo.json only when the session file does not exist (ENOENT).
+    if (todoValue === undefined) {
+      todoValue = await readOptionalFile(todoAnchorPath(workspace));
+    }
+  } else {
+    todoValue = await readOptionalFile(todoAnchorPath(workspace));
+  }
+  if (todoValue?.trim()) anchors['todo.json'] = todoValue.trimEnd();
+
+  for (const file of ['plan.md', 'decisions.md']) {
+    const value = await readOptionalFile(join(workspace, '.agent', 'anchors', file));
+    if (value?.trim()) anchors[file] = value.trimEnd();
   }
 
   for (const args of [['status', '--short'], ['diff', '--stat']]) {

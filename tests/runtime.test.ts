@@ -402,7 +402,7 @@ test('non-interactive ask denies writes and records approval in the append-only 
   expect(runtime.getApprovalLevel()).toBe('ask');
   expect(await runtime.turn('写入')).toEqual({ answer: 'permission_denied' });
   expect(JSON.parse(runtime.state.recentMessages.at(-2)!.content).error.retryable).toBe(false);
-  await expect(readFile(join(workspace, '.agent/anchors/todo.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(join(workspace, '.agent/anchors/sessions', runtime.state.sessionId, 'todo.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   const path = join(workspace, '.agent/sessions', runtime.state.sessionId + '.jsonl');
   const first = await readFile(path, 'utf8');
   runtime.setApprovalLevel('read-only');
@@ -652,7 +652,9 @@ test('todo writes an Anchor through a Turn and the next Turn can read it', async
   });
   runtime.setApprovalLevel('auto-edit');
   await runtime.turn('记录');
-  const stored = JSON.parse(await readFile(join(workspace, '.agent/anchors/todo.json'), 'utf8'));
+  const stored = JSON.parse(
+    await readFile(join(workspace, '.agent/anchors/sessions', runtime.state.sessionId, 'todo.json'), 'utf8'),
+  );
   expect(stored).toMatchObject([{ text: '写测试', done: false }]);
   expect(await runtime.turn('查看')).toMatchObject({ answer: expect.stringContaining('写测试') });
 });
